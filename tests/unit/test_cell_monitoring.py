@@ -807,6 +807,7 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
         ):
             s = self._create_local_session()
             self.addCleanup(s._close_client)
+            self.addCleanup(s._close_progress_bar, "op-p")
             self.assertTrue(s._cell_monitor_bridge.begin_operation("op-p"))
             poller = created_pollers[0]
             handler = s.client._progress_handlers[-1]
@@ -832,6 +833,8 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             poller.is_supported = False
             handler([StageInfo(1, 4, 3, 0, False)], 1, "op-p", False)
             self.assertEqual(len(bars), 2)
+            handler([StageInfo(1, 4, 4, 0, True)], 0, "op-p", True)
+            bars[1].close.assert_called_once()
 
     def test_ipython_extras_loads_and_unloads_cellmonitor_extension(self):
         from IPython.core.interactiveshell import InteractiveShell
