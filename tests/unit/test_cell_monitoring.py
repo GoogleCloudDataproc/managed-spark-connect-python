@@ -205,9 +205,34 @@ class TestCellMonitoringBridgeUnit(unittest.TestCase):
             [],
         )
 
+        class _LowerCondExc(Exception):
+
+            def getCondition(self):
+                return "operation_canceled"
+
+        class _LowerErrorClassExc(Exception):
+
+            def getErrorClass(self):
+                return "spark_job_cancelled"
+
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(_LowerCondExc()),
+            "CANCELLED",
+        )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(_LowerErrorClassExc()),
+            "CANCELLED",
+        )
+
         self.assertEqual(
             _cell_monitoring.classify_exception_outcome(
                 RuntimeError("SparkConnectGrpcException(OPERATION_CANCELED)")
+            ),
+            "CANCELLED",
+        )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(
+                RuntimeError("UnknownException(operation_canceled)")
             ),
             "CANCELLED",
         )
@@ -217,13 +242,32 @@ class TestCellMonitoringBridgeUnit(unittest.TestCase):
             ),
             "CANCELLED",
         )
-        # Echoed user SQL literals must not false-positive as cancellation.
         self.assertEqual(
             _cell_monitoring.classify_exception_outcome(
-                ValueError("ParseException: SELECT 'OPERATION_CANCELED'")
+                RuntimeError("[spark_job_cancelled] Job 0 cancelled")
             ),
-            "FAILED",
+            "CANCELLED",
         )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(
+                RuntimeError("ABORTED: job_cancelled")
+            ),
+            "CANCELLED",
+        )
+        # Echoed user SQL literals must not false-positive as cancellation.
+        for literal in (
+            "OPERATION_CANCELED",
+            "operation_canceled",
+            "JOB_CANCELLED",
+            "job_cancelled",
+            "spark_job_cancelled",
+        ):
+            self.assertEqual(
+                _cell_monitoring.classify_exception_outcome(
+                    ValueError(f"ParseException: SELECT '{literal}'")
+                ),
+                "FAILED",
+            )
         self.assertEqual(
             _cell_monitoring.classify_exception_outcome(
                 ValueError("Division by zero")
@@ -558,15 +602,25 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 )
                 mock_link.assert_not_called()
 
-                # 2. Lazy SELECT SQL skips begin_operation/finish_operation
+                # 2. Monitored SQL SELECT and DML both report begin/finish
                 lazy_req = s.client._execute_plan_request_with_metadata()
                 lazy_req.plan.command.sql_command.input.sql.query = (
                     "SELECT * FROM tbl"
                 )
-                self.assertEqual(s.client._execute(lazy_req, {}), "exec-ok")
-                self.assertNotIn(lazy_req.operation_id, poller.begun)
+                dml_req = s.client._execute_plan_request_with_metadata()
+                dml_req.plan.command.sql_command.input.sql.query = (
+                    "INSERT INTO dst SELECT * FROM src"
+                )
+                for sql_req in (lazy_req, dml_req):
+                    self.assertEqual(s.client._execute(sql_req, {}), "exec-ok")
+                    self.assertIn(sql_req.operation_id, poller.begun)
+                    self.assertEqual(
+                        poller.finished[-1],
+                        (sql_req.operation_id, "SUCCEEDED"),
+                    )
+                mock_link.assert_not_called()
 
-                # 3. Unmonitored _execute(): skips classification and displays link
+                # 3. Unmonitored _execute(): skips classification; gates link
                 mock_classify.reset_mock()
                 poller.is_supported = False
                 req_unmon = s.client._execute_plan_request_with_metadata()
@@ -575,6 +629,22 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                     s.client._execute(req_unmon, {})
                 mock_classify.assert_not_called()
                 mock_link.assert_called_once_with(req_unmon.operation_id)
+
+                mock_link.reset_mock()
+                eager_unmon = s.client._execute_plan_request_with_metadata()
+                eager_unmon.plan.command.sql_command.input.sql.query = (
+                    "INSERT INTO test_table_2 VALUES (1)"
+                )
+                self.assertEqual(s.client._execute(eager_unmon, {}), "exec-ok")
+                mock_link.assert_called_once_with(eager_unmon.operation_id)
+
+                mock_link.reset_mock()
+                lazy_unmon = s.client._execute_plan_request_with_metadata()
+                lazy_unmon.plan.command.sql_command.input.sql.query = (
+                    "SELECT * FROM tbl"
+                )
+                self.assertEqual(s.client._execute(lazy_unmon, {}), "exec-ok")
+                mock_link.assert_not_called()
 
     def test_iterator_closed_before_next_and_closed_mid_stream(self):
         self._patch_session_metadata()
@@ -613,27 +683,99 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             self.assertEqual(created_pollers, [])
             self.assertEqual(inner_closed, [])
 
-            # 2. Lazy SELECT SQL iterator skips monitoring too
+            # 2. Monitored SQL iterator runs monitoring; unmonitored gates link
             req_lazy = s.client._execute_plan_request_with_metadata()
             req_lazy.plan.command.sql_command.input.sql.query = "SELECT 1"
             self.assertEqual(
                 list(s.client._execute_and_fetch_as_iterator(req_lazy, {})),
                 ["row-1", "row-2"],
             )
-            self.assertEqual(created_pollers, [])
+            poller = created_pollers[0]
+            self.assertEqual(poller.begun, [req_lazy.operation_id])
+            self.assertEqual(
+                poller.finished, [(req_lazy.operation_id, "SUCCEEDED")]
+            )
+
+            with mock.patch.object(s, "_display_operation_link") as mock_link:
+                poller.is_supported = False
+                req_unmon_lazy = s.client._execute_plan_request_with_metadata()
+                req_unmon_lazy.plan.command.sql_command.input.sql.query = (
+                    "SELECT 1"
+                )
+                self.assertEqual(
+                    list(
+                        s.client._execute_and_fetch_as_iterator(
+                            req_unmon_lazy, {}
+                        )
+                    ),
+                    ["row-1", "row-2"],
+                )
+                mock_link.assert_not_called()
+
+                req_unmon_dml = s.client._execute_plan_request_with_metadata()
+                req_unmon_dml.plan.command.sql_command.input.sql.query = (
+                    "INSERT INTO test_table_2 VALUES (1)"
+                )
+                self.assertEqual(
+                    list(
+                        s.client._execute_and_fetch_as_iterator(
+                            req_unmon_dml, {}
+                        )
+                    ),
+                    ["row-1", "row-2"],
+                )
+                mock_link.assert_called_once_with(req_unmon_dml.operation_id)
+
+            poller.is_supported = True
 
             # 3. Closed mid-stream -> closes inner generator and reports CANCELLED
             req_mid = s.client._execute_plan_request_with_metadata()
             it_mid = s.client._execute_and_fetch_as_iterator(req_mid, {})
             self.assertEqual(next(it_mid), "row-1")
-            poller = created_pollers[0]
             self.assertIn(req_mid.operation_id, poller.active_ops)
             it_mid.close()
             self.assertIn(req_mid.operation_id, inner_closed)
             self.assertEqual(
-                poller.finished, [(req_mid.operation_id, "CANCELLED")]
+                poller.finished[-1], (req_mid.operation_id, "CANCELLED")
             )
             self.assertEqual(poller.active_ops, set())
+
+            # 4. Missing bridge still gates operation link on lazy SQL
+            s._cell_monitor_bridge = None
+            with mock.patch.object(s, "_display_operation_link") as mock_link:
+                req_no_bridge_lazy = (
+                    s.client._execute_plan_request_with_metadata()
+                )
+                req_no_bridge_lazy.plan.command.sql_command.input.sql.query = (
+                    "SELECT 1"
+                )
+                self.assertEqual(
+                    list(
+                        s.client._execute_and_fetch_as_iterator(
+                            req_no_bridge_lazy, {}
+                        )
+                    ),
+                    ["row-1", "row-2"],
+                )
+                mock_link.assert_not_called()
+
+                req_no_bridge_dml = (
+                    s.client._execute_plan_request_with_metadata()
+                )
+                req_no_bridge_dml.plan.command.sql_command.input.sql.query = (
+                    "INSERT INTO test_table_2 VALUES (1)"
+                )
+                self.assertEqual(
+                    list(
+                        s.client._execute_and_fetch_as_iterator(
+                            req_no_bridge_dml, {}
+                        )
+                    ),
+                    ["row-1", "row-2"],
+                )
+                mock_link.assert_called_once_with(
+                    req_no_bridge_dml.operation_id
+                )
 
     def test_progress_handler_suppression_done_guard_and_resumption(self):
         self._patch_session_metadata()

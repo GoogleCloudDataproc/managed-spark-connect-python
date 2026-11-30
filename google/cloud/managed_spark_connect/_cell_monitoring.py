@@ -25,7 +25,8 @@ _CELL_MONITOR_EXTENSION = "managed_spark_cell_monitoring.spark_connect"
 # Match structured cancellation tokens (brackets, parens, or error prefixes),
 # avoiding false positives on user SQL echoed inside quotes (e.g. "'OPERATION_CANCELED'").
 _CANCELLED_MSG_RE = re.compile(
-    r"(?:\[|\(|:\s+|^)(?:OPERATION_CANCELED|JOB_CANCELLED)\b"
+    r"(?:\[|\(|:\s+|^)(?:OPERATION_CANCELED|SPARK_JOB_CANCELLED|JOB_CANCELLED)\b",
+    re.IGNORECASE,
 )
 
 
@@ -56,9 +57,11 @@ def classify_exception_outcome(exc: BaseException) -> str:
                 cur, "getErrorClass", None
             )
             if callable(cond_fn):
-                cond = cond_fn() or ""
-                if "CANCELED" in cond or "CANCELLED" in cond:
-                    return "CANCELLED"
+                cond = cond_fn()
+                if isinstance(cond, str):
+                    cond_upper = cond.upper()
+                    if "CANCELED" in cond_upper or "CANCELLED" in cond_upper:
+                        return "CANCELLED"
         except Exception:
             pass
         try:

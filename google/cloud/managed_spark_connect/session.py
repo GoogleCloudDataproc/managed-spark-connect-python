@@ -2090,13 +2090,11 @@ class ManagedSparkSession(SparkSession):
         def execute_hook(inner):
             def _execute(req, *args, **kwargs):
                 bridge = self.__dict__.get("_cell_monitor_bridge")
-                monitored = False
-                if not self._sql_lazy_transformation(req):
-                    monitored = bridge is not None and bridge.begin_operation(
-                        req.operation_id
-                    )
-                    if not monitored:
-                        self._display_operation_link(req.operation_id)
+                monitored = bridge is not None and bridge.begin_operation(
+                    req.operation_id
+                )
+                if not monitored and not self._sql_lazy_transformation(req):
+                    self._display_operation_link(req.operation_id)
                 outcome = "SUCCEEDED"
                 try:
                     return inner(req, *args, **kwargs)
@@ -2117,7 +2115,9 @@ class ManagedSparkSession(SparkSession):
         def execute_and_fetch_as_iterator_hook(inner):
             def _execute_and_fetch_as_iterator(req, *args, **kwargs):
                 bridge = self.__dict__.get("_cell_monitor_bridge")
-                if bridge is None or self._sql_lazy_transformation(req):
+                if bridge is None:
+                    if not self._sql_lazy_transformation(req):
+                        self._display_operation_link(req.operation_id)
                     return inner(req, *args, **kwargs)
                 return self._monitored_stream(bridge, inner, req, args, kwargs)
 
@@ -2378,7 +2378,8 @@ class ManagedSparkSession(SparkSession):
     ):
         """Starts monitoring lazily on first iteration so unconsumed generators never leak."""
         if not bridge.begin_operation(req.operation_id):
-            self._display_operation_link(req.operation_id)
+            if not self._sql_lazy_transformation(req):
+                self._display_operation_link(req.operation_id)
             yield from inner(req, *args, **kwargs)
             return
         outcome = "CANCELLED"
