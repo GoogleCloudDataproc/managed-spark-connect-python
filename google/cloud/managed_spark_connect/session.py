@@ -799,6 +799,125 @@ def _session_state_attrs(session: Any) -> Dict[str, Any]:
     return attrs
 
 
+_LAZY_SQL_KEYWORDS = frozenset({"select", "values", "table", "from"})
+
+
+def _skip_sql_ws_and_comments(sql: str, pos: int) -> int:
+    """Advance ``pos`` past whitespace, ``--`` comments, and ``/* ... */``."""
+    n = len(sql)
+    while pos < n:
+        if sql[pos].isspace():
+            pos += 1
+        elif sql.startswith("--", pos):
+            nl = sql.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        elif sql.startswith("/*", pos):
+            depth, pos = 1, pos + 2
+            while pos < n and depth > 0:
+                if sql.startswith("/*", pos):
+                    depth, pos = depth + 1, pos + 2
+                elif sql.startswith("*/", pos):
+                    depth, pos = depth - 1, pos + 2
+                else:
+                    pos += 1
+        else:
+            break
+    return pos
+
+
+def _next_sql_token(sql: str, pos: int) -> Tuple[Optional[str], int]:
+    """Return the next lexical SQL token and offset, skipping comments."""
+    pos = _skip_sql_ws_and_comments(sql, pos)
+    n = len(sql)
+    if pos >= n:
+        return None, pos
+    ch = sql[pos]
+    if ch in ("(", ")", ","):
+        return ch, pos + 1
+    if ch in ("'", '"', "`"):
+        start, pos = pos, pos + 1
+        while pos < n:
+            if sql[pos] == "\\" and ch != "`":
+                pos += 2
+            elif sql[pos] == ch:
+                pos += 1
+                if pos < n and sql[pos] == ch:
+                    pos += 1
+                else:
+                    break
+            else:
+                pos += 1
+        return sql[start:pos], pos
+    if ch.isalpha() or ch == "_":
+        end = pos + 1
+        while end < n and (sql[end].isalnum() or sql[end] == "_"):
+            end += 1
+        return sql[pos:end], end
+    return ch, pos + 1
+
+
+def _skip_sql_parens(sql: str, pos: int) -> Optional[int]:
+    """Skip past a parenthesized block whose opening ``(`` was just read."""
+    depth = 1
+    while depth > 0:
+        tok, pos = _next_sql_token(sql, pos)
+        if tok is None:
+            return None
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+    return pos
+
+
+def _is_lazy_sql_query(query: str) -> bool:
+    """Whether a SQL statement is a lazy query rather than eager DML/DDL."""
+    tok, pos = _next_sql_token(query, 0)
+    while tok == "(":
+        tok, pos = _next_sql_token(query, pos)
+    if tok is None:
+        return False
+    kw = tok.lower()
+    if kw in _LAZY_SQL_KEYWORDS:
+        return True
+    if kw != "with":
+        return False
+
+    tok, pos = _next_sql_token(query, pos)
+    if tok is not None and tok.lower() == "recursive":
+        tok, pos = _next_sql_token(query, pos)
+
+    while tok is not None:
+        if not (tok.startswith("`") or tok[0].isalpha() or tok[0] == "_"):
+            return False
+        tok, pos = _next_sql_token(query, pos)
+        if tok == "(":
+            next_pos = _skip_sql_parens(query, pos)
+            if next_pos is None:
+                return False
+            tok, pos = _next_sql_token(query, next_pos)
+        if tok is None or tok.lower() != "as":
+            return False
+        tok, pos = _next_sql_token(query, pos)
+        if tok is not None and tok.lower() == "not":
+            tok, pos = _next_sql_token(query, pos)
+        if tok is not None and tok.lower() == "materialized":
+            tok, pos = _next_sql_token(query, pos)
+        if tok != "(":
+            return False
+        next_pos = _skip_sql_parens(query, pos)
+        if next_pos is None:
+            return False
+        tok, pos = _next_sql_token(query, next_pos)
+        if tok == ",":
+            tok, pos = _next_sql_token(query, pos)
+            continue
+        while tok == "(":
+            tok, pos = _next_sql_token(query, pos)
+        return tok is not None and tok.lower() in _LAZY_SQL_KEYWORDS
+    return False
+
+
 class ManagedSparkSession(SparkSession):
     """The entry point to programming Spark with the Dataset and DataFrame API.
 
@@ -2567,12 +2686,14 @@ class ManagedSparkSession(SparkSession):
 
     @staticmethod
     def _sql_lazy_transformation(req):
-        # Select SQL command
+        # Lazy SQL query (SELECT, VALUES, TABLE, FROM, or WITH ... query)
         try:
             query = req.plan.command.sql_command.input.sql.query
-            return "select" in query.strip().lower().split()
         except AttributeError:
             return False
+        if not isinstance(query, str):
+            return False
+        return _is_lazy_sql_query(query)
 
     def _monitored_stream(
         self,

@@ -644,18 +644,26 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 mock_classify.assert_not_called()
                 mock_link.assert_called_once_with(req_unmon.operation_id)
 
-                mock_link.reset_mock()
-                eager_unmon = s.client._execute_plan_request_with_metadata()
-                eager_unmon.plan.command.sql_command.input.sql.query = (
-                    "INSERT INTO test_table_2 VALUES (1)"
-                )
-                self.assertEqual(s.client._execute(eager_unmon, {}), "exec-ok")
-                mock_link.assert_called_once_with(eager_unmon.operation_id)
+                for eager_sql in (
+                    "INSERT INTO test_table_2 VALUES (1)",
+                    "INSERT INTO dst SELECT * FROM src",
+                    "CREATE TABLE dst AS SELECT * FROM src",
+                    "WITH cte AS (SELECT 1) INSERT INTO dst SELECT * FROM cte",
+                ):
+                    mock_link.reset_mock()
+                    eager_unmon = s.client._execute_plan_request_with_metadata()
+                    eager_unmon.plan.command.sql_command.input.sql.query = (
+                        eager_sql
+                    )
+                    self.assertEqual(
+                        s.client._execute(eager_unmon, {}), "exec-ok"
+                    )
+                    mock_link.assert_called_once_with(eager_unmon.operation_id)
 
                 mock_link.reset_mock()
                 lazy_unmon = s.client._execute_plan_request_with_metadata()
                 lazy_unmon.plan.command.sql_command.input.sql.query = (
-                    "SELECT * FROM tbl"
+                    "-- comment\nSELECT * FROM tbl"
                 )
                 self.assertEqual(s.client._execute(lazy_unmon, {}), "exec-ok")
                 mock_link.assert_not_called()
@@ -746,7 +754,7 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
 
                 req_unmon_dml = s.client._execute_plan_request_with_metadata()
                 req_unmon_dml.plan.command.sql_command.input.sql.query = (
-                    "INSERT INTO test_table_2 VALUES (1)"
+                    "INSERT INTO dst SELECT * FROM src"
                 )
                 self.assertEqual(
                     list(
