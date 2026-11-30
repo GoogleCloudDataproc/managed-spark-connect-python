@@ -888,7 +888,9 @@ def _is_lazy_sql_query(query: str) -> bool:
         tok, pos = _next_sql_token(query, pos)
 
     while tok is not None:
-        if not (tok.startswith("`") or tok[0].isalpha() or tok[0] == "_"):
+        if not (
+            tok.startswith(("`", '"')) or tok[0].isalpha() or tok[0] == "_"
+        ):
             return False
         tok, pos = _next_sql_token(query, pos)
         if tok == "(":

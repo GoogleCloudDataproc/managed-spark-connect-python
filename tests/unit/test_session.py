@@ -2788,6 +2788,7 @@ class ManagedSparkConnectClientTest(unittest.TestCase):
             "WITH RECURSIVE cte(n) AS (\n  SELECT 1 UNION ALL SELECT n + 1 FROM cte WHERE n < 5\n) SELECT * FROM cte",
             "WITH cte1 AS (SELECT ') AS INSERT' AS s), cte2(x) AS (SELECT 1) (SELECT * FROM cte1)",
             "WITH `select_cte` AS (SELECT 1) VALUES (1)",
+            'WITH "select_cte" AS (SELECT 1) VALUES (1)',
         ]
         for query in lazy_queries:
             with self.subTest(lazy=query):
@@ -2809,6 +2810,7 @@ class ManagedSparkConnectClientTest(unittest.TestCase):
             "CACHE TABLE cached AS SELECT * FROM src",
             "COPY INTO dst FROM (SELECT * FROM src)",
             "WITH cte AS (SELECT 1) INSERT INTO dst SELECT * FROM cte",
+            'WITH "my_cte" AS (SELECT 1) INSERT INTO dst SELECT * FROM "my_cte"',
             "WITH cte AS (SELECT 1), cte2(a) AS (SELECT 2) MERGE INTO tgt USING cte2 ON tgt.a = cte2.a WHEN MATCHED THEN DELETE",
             "WITH cte AS (SELECT 1) UPDATE tgt SET a = 1 WHERE EXISTS (SELECT 1 FROM cte)",
             "WITH cte AS (SELECT 1) DELETE FROM tgt WHERE id IN (SELECT id FROM cte)",
