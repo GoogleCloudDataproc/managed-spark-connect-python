@@ -20,15 +20,16 @@ import types
 from typing import Any, List
 import unittest
 from unittest import mock
+import warnings
 import weakref
 
 import grpc
+from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect.shell.progress import StageInfo
 
 from google.cloud.managed_spark_connect import _cell_monitoring
-from google.cloud.managed_spark_connect.client.core import (
-    _UNGUARDED_METHOD_SUFFIXES,
-)
+from google.cloud.managed_spark_connect.client import core
+from google.cloud.managed_spark_connect.exceptions import SessionNotActiveError
 from google.cloud.managed_spark_connect.session import ManagedSparkSession
 
 
@@ -44,6 +45,46 @@ class _FakeRpcError(grpc.RpcError):
 
     def details(self) -> str:
         return self._details
+
+
+class _FakeMultiCallable:
+
+    def __init__(self):
+        self.calls: List[Any] = []
+
+    def __call__(self, request, **_kwargs):
+        self.calls.append(request)
+        return f"response:{request}"
+
+
+class _FakeGrpcChannel(grpc.Channel):
+
+    def __init__(self):
+        self.multicallables: dict[str, _FakeMultiCallable] = {}
+
+    def _get(self, method: str) -> _FakeMultiCallable:
+        return self.multicallables.setdefault(method, _FakeMultiCallable())
+
+    def unary_unary(self, method, *args, **kwargs):
+        return self._get(method)
+
+    def unary_stream(self, method, *args, **kwargs):
+        return self._get(method)
+
+    def stream_unary(self, method, *args, **kwargs):
+        return self._get(method)
+
+    def stream_stream(self, method, *args, **kwargs):
+        return self._get(method)
+
+    def subscribe(self, callback, try_to_connect=False):
+        return None
+
+    def unsubscribe(self, callback):
+        return None
+
+    def close(self):
+        return None
 
 
 class _FakePoller:
@@ -93,12 +134,38 @@ class _FakePoller:
 
 class TestCellMonitoringBridgeUnit(unittest.TestCase):
 
-    def test_get_status_is_unguarded_method_suffix(self):
-        self.assertTrue(
-            "/spark.connect.SparkConnectService/GetStatus".endswith(
-                _UNGUARDED_METHOD_SUFFIXES
-            )
+    def test_proxied_channel_get_status_bypasses_liveness_guard(self):
+        fake_inner = _FakeGrpcChannel()
+        guard = mock.Mock(return_value=False)
+        with (
+            mock.patch.object(
+                core.proxy, "ManagedSparkSessionProxy"
+            ) as proxy_cls,
+            mock.patch.object(core.proxy, "get_refreshed_credentials"),
+            mock.patch.object(core, "DefaultChannelBuilder") as builder_cls,
+        ):
+            proxy_cls.return_value.port = 12345
+            builder_cls.return_value.toChannel.return_value = fake_inner
+            channel = core.ProxiedChannel("example.com", guard)
+
+        get_status = channel.unary_unary(
+            "/spark.connect.SparkConnectService/GetStatus"
         )
+        self.assertIs(
+            get_status,
+            fake_inner.multicallables[
+                "/spark.connect.SparkConnectService/GetStatus"
+            ],
+        )
+        self.assertEqual(get_status("status-req"), "response:status-req")
+        guard.assert_not_called()
+
+        analyze_plan = channel.unary_unary(
+            "/spark.connect.SparkConnectService/AnalyzePlan"
+        )
+        with self.assertRaises(SessionNotActiveError):
+            analyze_plan("analyze-req")
+        guard.assert_called_once()
 
     def test_classify_exception_outcome(self):
         self.assertEqual(
@@ -116,10 +183,46 @@ class TestCellMonitoringBridgeUnit(unittest.TestCase):
             "CANCELLED",
         )
 
-        wrapped = RuntimeError("SparkConnectGrpcException(OPERATION_CANCELED)")
+        class _GrpcStatusExc(Exception):
+            grpc_status_code = grpc.StatusCode.CANCELLED
+
         self.assertEqual(
-            _cell_monitoring.classify_exception_outcome(wrapped),
+            _cell_monitoring.classify_exception_outcome(_GrpcStatusExc()),
             "CANCELLED",
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pyspark_cancel = SparkConnectGrpcException(
+                "Operation aborted", errorClass="OPERATION_CANCELED"
+            )
+            self.assertEqual(
+                _cell_monitoring.classify_exception_outcome(pyspark_cancel),
+                "CANCELLED",
+            )
+        self.assertEqual(
+            [w for w in caught if issubclass(w.category, FutureWarning)],
+            [],
+        )
+
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(
+                RuntimeError("SparkConnectGrpcException(OPERATION_CANCELED)")
+            ),
+            "CANCELLED",
+        )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(
+                RuntimeError("[JOB_CANCELLED] stopped")
+            ),
+            "CANCELLED",
+        )
+        # Echoed user SQL literals must not false-positive as cancellation.
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(
+                ValueError("ParseException: SELECT 'OPERATION_CANCELED'")
+            ),
+            "FAILED",
         )
         self.assertEqual(
             _cell_monitoring.classify_exception_outcome(
@@ -128,23 +231,63 @@ class TestCellMonitoringBridgeUnit(unittest.TestCase):
             "FAILED",
         )
 
-        class _BrokenExc(Exception):
+        class _BrokenGrpcStatusExc(Exception):
 
             @property
             def grpc_status_code(self):
-                raise RuntimeError("broken descriptor")
+                raise RuntimeError("broken grpc_status_code")
+
+        class _BrokenStrExc(Exception):
 
             def __str__(self) -> str:
                 raise RuntimeError("broken str")
 
+        class _BrokenCauseExc(Exception):
+
+            @property
+            def __cause__(self):
+                raise RuntimeError("broken cause")
+
         self.assertEqual(
-            _cell_monitoring.classify_exception_outcome(_BrokenExc()),
+            _cell_monitoring.classify_exception_outcome(
+                _BrokenGrpcStatusExc("boom")
+            ),
+            "FAILED",
+        )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(_BrokenStrExc()),
+            "FAILED",
+        )
+        self.assertEqual(
+            _cell_monitoring.classify_exception_outcome(_BrokenCauseExc()),
             "FAILED",
         )
 
+        # Broken outer wrapper still inspects cause/context chain.
+        try:
+            try:
+                raise _FakeRpcError(grpc.StatusCode.CANCELLED, "root cancel")
+            except BaseException as root:
+                raise _BrokenGrpcStatusExc("outer wrapper") from root
+        except BaseException as wrapped:
+            self.assertEqual(
+                _cell_monitoring.classify_exception_outcome(wrapped),
+                "CANCELLED",
+            )
+
+        class _NonExceptionGetCondition(Exception):
+
+            def getCondition(self):
+                raise KeyboardInterrupt("interrupt")
+
+        with self.assertRaises(KeyboardInterrupt):
+            _cell_monitoring.classify_exception_outcome(
+                _NonExceptionGetCondition()
+            )
+
     def test_noop_when_cell_monitoring_extension_not_loaded(self):
         with mock.patch.dict(
-            sys.modules, {"managed_spark_cell_monitoring.spark_connect": None}
+            sys.modules, {_cell_monitoring._CELL_MONITOR_EXTENSION: None}
         ):
             bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
             self.assertFalse(bridge.begin_operation("op-1"))
@@ -152,6 +295,53 @@ class TestCellMonitoringBridgeUnit(unittest.TestCase):
             bridge.note_spark_tasks_seen("op-1")
             bridge.finish_operation("op-1", outcome="SUCCEEDED")
             bridge.close()
+
+    def test_bridge_error_handling_factory_latch_and_close_hygiene(self):
+        calls = 0
+
+        def _raising_factory(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("boom")
+
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = _raising_factory  # type: ignore[attr-defined]
+        with mock.patch.dict(
+            sys.modules, {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod}
+        ):
+            b1 = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
+            self.assertFalse(b1.begin_operation("op-1"))
+            self.assertFalse(b1.begin_operation("op-2"))
+            self.assertEqual(calls, 1)
+
+        finish_calls = 0
+
+        class _BrokenFinishPoller(_FakePoller):
+
+            def finish_operation(
+                self, operation_id: str, outcome: str = "SUCCEEDED"
+            ) -> None:
+                nonlocal finish_calls
+                finish_calls += 1
+                raise TypeError("internal type mismatch")
+
+        created: List[_BrokenFinishPoller] = []
+        fake_mod2 = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod2.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            created.append(_BrokenFinishPoller(client, **kw)) or created[-1]
+        )
+        client = mock.MagicMock()
+        with mock.patch.dict(
+            sys.modules, {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod2}
+        ):
+            b2 = _cell_monitoring.SessionCellMonitorBridge(client)
+            self.assertTrue(b2.begin_operation("op-3"))
+            b2.finish_operation("op-3", outcome="SUCCEEDED")
+            self.assertEqual(finish_calls, 1)
+            b2.close()
+            self.assertIsNone(b2._client)
+            self.assertTrue(created[0].closed)
+            self.assertFalse(b2.begin_operation("op-4"))
 
 
 class TestSessionAndExtrasIntegration(unittest.TestCase):
@@ -164,11 +354,25 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
         session._register_progress_execution_handler()
         return session
 
-    def test_session_hooks_outcomes_progress_suppression_fallback_and_gc(self):
-        created_pollers: List[_FakePoller] = []
-        fake_mod = types.ModuleType(
-            "managed_spark_cell_monitoring.spark_connect"
+    def _patch_session_metadata(self):
+        p_proj = mock.patch.object(ManagedSparkSession, "_project_id", "proj-1")
+        p_reg = mock.patch.object(ManagedSparkSession, "_region", "us-central1")
+        p_sid = mock.patch.object(
+            ManagedSparkSession, "_active_s8s_session_id", "sc-sess-1"
         )
+        p_file = mock.patch.object(
+            ManagedSparkSession,
+            "_get_active_session_file_path",
+            return_value=None,
+        )
+        for p in (p_proj, p_reg, p_sid, p_file):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_session_hooks_outcomes_progress_suppression_fallback_and_gc(self):
+        self._patch_session_metadata()
+        created_pollers: List[_FakePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
 
         def _factory(client, **kwargs):
             p = _FakePoller(client, **kwargs)
@@ -179,12 +383,8 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
 
         with mock.patch.dict(
             sys.modules,
-            {"managed_spark_cell_monitoring.spark_connect": fake_mod},
+            {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod},
         ):
-            ManagedSparkSession._project_id = "proj-1"
-            ManagedSparkSession._region = "us-central1"
-            ManagedSparkSession._active_s8s_session_id = "sc-sess-1"
-
             bars_opened: List[Any] = []
             ManagedSparkSession._set_tqdm_factory(
                 lambda **kw: bars_opened.append(kw)
@@ -201,7 +401,7 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 for h in s.client._progress_handlers:
                     h([StageInfo(1, 4, 2, 0, False)], 2, r.operation_id, False)
                 yielded_during_active.append(
-                    s._cell_monitor_poller.should_suppress_progress_bar(
+                    s._cell_monitor_bridge.should_suppress_progress_bar(
                         r.operation_id
                     )
                 )
@@ -212,163 +412,298 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                     raise KeyboardInterrupt()
                 yield "batch-2"
 
-            with mock.patch.dict(
-                "os.environ",
-                {"MANAGED_SPARK_CONNECT_FORCE_PROGRESS_BAR": "1"},
-            ):
-                with mock.patch(
-                    "pyspark.sql.connect.client.core.SparkConnectClient._execute_and_fetch_as_iterator",
-                    side_effect=_fake_stream,
-                ):
-                    s2 = self._create_local_session()
-                    active_sess.append(s2)
-                    req1 = s2.client._execute_plan_request_with_metadata()
-
-                    with mock.patch.object(
-                        s2, "_display_operation_link"
-                    ) as mock_link:
-                        # 1. Normal exhaustion -> outcome="SUCCEEDED"
-                        it = s2.client._execute_and_fetch_as_iterator(req1, {})
-                        self.assertEqual(next(it), "batch-1")
-                        self.assertEqual(yielded_during_active, [True])
-                        self.assertEqual(len(created_pollers), 1)
-                        poller = created_pollers[0]
-                        self.assertEqual(poller.finished, [])
-                        self.assertEqual(
-                            poller.spark_ui_url_getter(),
-                            "https://console.cloud.google.com/dataproc/interactive/us-central1/sc-sess-1/sparkApplications/applications?project=proj-1",
-                        )
-                        self.assertEqual(next(it), "batch-2")
-                        with self.assertRaises(StopIteration):
-                            next(it)
-                        mock_link.assert_not_called()
-                        self.assertEqual(
-                            poller.finished, [(req1.operation_id, "SUCCEEDED")]
-                        )
-                        self.assertEqual(
-                            poller.spark_tasks_seen, [req1.operation_id]
-                        )
-
-                        # 2. Mid-stream exception -> outcome="FAILED"
-                        stream_mode = "fail"
-                        req2 = s2.client._execute_plan_request_with_metadata()
-                        it2 = s2.client._execute_and_fetch_as_iterator(req2, {})
-                        self.assertEqual(next(it2), "batch-1")
-                        with self.assertRaises(RuntimeError):
-                            next(it2)
-                        self.assertEqual(
-                            poller.finished[-1], (req2.operation_id, "FAILED")
-                        )
-
-                        # 3. KeyboardInterrupt -> outcome="CANCELLED"
-                        stream_mode = "cancel"
-                        req3 = s2.client._execute_plan_request_with_metadata()
-                        it3 = s2.client._execute_and_fetch_as_iterator(req3, {})
-                        self.assertEqual(next(it3), "batch-1")
-                        with self.assertRaises(KeyboardInterrupt):
-                            next(it3)
-                        self.assertEqual(
-                            poller.finished[-1],
-                            (req3.operation_id, "CANCELLED"),
-                        )
-
-                        # 4. Fallback callback displays suppressed operation link
-                        poller.on_fallback(["op-fallback"])
-                        mock_link.assert_called_once_with("op-fallback")
-
-                self.assertEqual(bars_opened, [])
-
-                # Verify _close_client stops poller and leaves zero refcycles pinning session
-                active_sess.clear()
-                del it, it2, it3
-                ManagedSparkSession._forget_server_session(s2)
-                weak_s2 = weakref.ref(s2)
-                s2._close_client()
-                self.assertTrue(poller.closed)
-                del s2
-                gc.collect()
-                self.assertIsNone(weak_s2())
-
-    def test_execute_unmonitored_skips_classification_and_del_closes_poller(
-        self,
-    ):
-        created_pollers: List[_FakePoller] = []
-        fake_mod = types.ModuleType(
-            "managed_spark_cell_monitoring.spark_connect"
-        )
-
-        def _factory(client, **kwargs):
-            # Do not retain a strong reference from the test's list back to
-            # `client` -> hooks -> `session`, so GC can collect `session`
-            # without _close_client() clearing the hooks first.
-            p = _FakePoller(None, **kwargs)
-            p.is_supported = False
-            created_pollers.append(p)
-            return p
-
-        fake_mod.create_session_poller = _factory  # type: ignore[attr-defined]
-
-        def _boom(r, *a, **kw):
-            raise RuntimeError("execute failed")
-
-        def _exercise_and_drop():
             with (
                 mock.patch.dict(
-                    sys.modules,
-                    {"managed_spark_cell_monitoring.spark_connect": fake_mod},
+                    "os.environ",
+                    {"MANAGED_SPARK_CONNECT_FORCE_PROGRESS_BAR": "1"},
                 ),
-                mock.patch("atexit.register"),
                 mock.patch(
-                    "pyspark.sql.connect.client.core.SparkConnectClient._execute",
-                    side_effect=_boom,
+                    "pyspark.sql.connect.client.core.SparkConnectClient._execute_and_fetch_as_iterator",
+                    side_effect=_fake_stream,
                 ),
-                mock.patch.object(
-                    _cell_monitoring,
-                    "classify_exception_outcome",
-                    wraps=_cell_monitoring.classify_exception_outcome,
-                ) as mock_classify,
             ):
-                s = self._create_local_session()
-                req = s.client._execute_plan_request_with_metadata()
-                with (
-                    mock.patch.object(s, "_display_operation_link"),
-                    self.assertRaises(RuntimeError),
-                ):
-                    s.client._execute(req, {})
-                mock_classify.assert_not_called()
-                self.assertEqual(len(created_pollers), 1)
-                poller = created_pollers[0]
-                self.assertEqual(poller.finished, [])
+                s2 = self._create_local_session()
+                active_sess.append(s2)
+                req1 = s2.client._execute_plan_request_with_metadata()
 
-                ManagedSparkSession._forget_server_session(s)
-                weak_s = weakref.ref(s)
-                self.assertFalse(poller.closed)
-                return poller, weak_s
+                with mock.patch.object(
+                    s2, "_display_operation_link"
+                ) as mock_link:
+                    # 1. Normal exhaustion -> outcome="SUCCEEDED"
+                    it = s2.client._execute_and_fetch_as_iterator(req1, {})
+                    self.assertEqual(next(it), "batch-1")
+                    self.assertEqual(yielded_during_active, [True])
+                    self.assertEqual(len(created_pollers), 1)
+                    poller = created_pollers[0]
+                    self.assertEqual(poller.finished, [])
+                    expected_url = (
+                        "https://console.cloud.google.com/dataproc/interactive/"
+                        "us-central1/sc-sess-1/sparkApplications/applications"
+                        "?project=proj-1"
+                    )
+                    self.assertEqual(poller.spark_ui_url_getter(), expected_url)
+                    self.assertIn(expected_url, s2._repr_html_())
+                    self.assertEqual(next(it), "batch-2")
+                    with self.assertRaises(StopIteration):
+                        next(it)
+                    mock_link.assert_not_called()
+                    self.assertEqual(
+                        poller.finished, [(req1.operation_id, "SUCCEEDED")]
+                    )
+                    self.assertEqual(
+                        poller.spark_tasks_seen, [req1.operation_id]
+                    )
 
-        with mock.patch(
-            "pyspark.sql.connect.client.core.SparkConnectClient.close"
-        ):
-            poller, weak_s = _exercise_and_drop()
+                    # 2. Mid-stream exception -> outcome="FAILED"
+                    stream_mode = "fail"
+                    req2 = s2.client._execute_plan_request_with_metadata()
+                    it2 = s2.client._execute_and_fetch_as_iterator(req2, {})
+                    self.assertEqual(next(it2), "batch-1")
+                    with self.assertRaises(RuntimeError):
+                        next(it2)
+                    self.assertEqual(
+                        poller.finished[-1], (req2.operation_id, "FAILED")
+                    )
+
+                    # 3. KeyboardInterrupt -> outcome="CANCELLED"
+                    stream_mode = "cancel"
+                    req3 = s2.client._execute_plan_request_with_metadata()
+                    it3 = s2.client._execute_and_fetch_as_iterator(req3, {})
+                    self.assertEqual(next(it3), "batch-1")
+                    with self.assertRaises(KeyboardInterrupt):
+                        next(it3)
+                    self.assertEqual(
+                        poller.finished[-1],
+                        (req3.operation_id, "CANCELLED"),
+                    )
+
+                    # 4. Fallback callback displays suppressed operation link
+                    poller.on_fallback(["op-fallback"])
+                    mock_link.assert_called_once_with("op-fallback")
+
+            self.assertEqual(bars_opened, [])
+
+            # Verify _close_client stops poller and leaves zero refcycles pinning session
+            active_sess.clear()
+            del it, it2, it3
+            ManagedSparkSession._forget_server_session(s2)
+            weak_s2 = weakref.ref(s2)
+            s2._close_client()
+            self.assertTrue(poller.closed)
+            del s2
             gc.collect()
-        self.assertTrue(poller.closed)
-        self.assertIsNone(weak_s())
+            self.assertIsNone(weak_s2())
+
+    def test_monitored_and_unmonitored_execute_and_lazy_sql_skip(self):
+        self._patch_session_metadata()
+        created_pollers: List[_FakePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            created_pollers.append(_FakePoller(client, **kw))
+            or created_pollers[-1]
+        )
+
+        modes_by_op: dict[str, str] = {}
+
+        def _exec_behavior(req, *a, **kw):
+            mode = modes_by_op.get(req.operation_id, "ok")
+            if mode == "fail":
+                raise RuntimeError("execute failed")
+            if mode == "cancel":
+                raise _FakeRpcError(grpc.StatusCode.CANCELLED, "user aborted")
+            return "exec-ok"
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod},
+            ),
+            mock.patch(
+                "pyspark.sql.connect.client.core.SparkConnectClient._execute",
+                side_effect=_exec_behavior,
+            ),
+            mock.patch.object(
+                _cell_monitoring,
+                "classify_exception_outcome",
+                wraps=_cell_monitoring.classify_exception_outcome,
+            ) as mock_classify,
+        ):
+            s = self._create_local_session()
+            self.addCleanup(s._close_client)
+
+            with mock.patch.object(s, "_display_operation_link") as mock_link:
+                # 1. Monitored _execute(): SUCCEEDED, FAILED, CANCELLED
+                req_ok = s.client._execute_plan_request_with_metadata()
+                modes_by_op[req_ok.operation_id] = "ok"
+                self.assertEqual(s.client._execute(req_ok, {}), "exec-ok")
+
+                req_fail = s.client._execute_plan_request_with_metadata()
+                modes_by_op[req_fail.operation_id] = "fail"
+                with self.assertRaises(RuntimeError):
+                    s.client._execute(req_fail, {})
+
+                req_cancel = s.client._execute_plan_request_with_metadata()
+                modes_by_op[req_cancel.operation_id] = "cancel"
+                with self.assertRaises(grpc.RpcError):
+                    s.client._execute(req_cancel, {})
+
+                poller = created_pollers[0]
+                self.assertEqual(
+                    poller.finished,
+                    [
+                        (req_ok.operation_id, "SUCCEEDED"),
+                        (req_fail.operation_id, "FAILED"),
+                        (req_cancel.operation_id, "CANCELLED"),
+                    ],
+                )
+                mock_link.assert_not_called()
+
+                # 2. Lazy SELECT SQL skips begin_operation/finish_operation
+                lazy_req = s.client._execute_plan_request_with_metadata()
+                lazy_req.plan.command.sql_command.input.sql.query = (
+                    "SELECT * FROM tbl"
+                )
+                self.assertEqual(s.client._execute(lazy_req, {}), "exec-ok")
+                self.assertNotIn(lazy_req.operation_id, poller.begun)
+
+                # 3. Unmonitored _execute(): skips classification and displays link
+                mock_classify.reset_mock()
+                poller.is_supported = False
+                req_unmon = s.client._execute_plan_request_with_metadata()
+                modes_by_op[req_unmon.operation_id] = "fail"
+                with self.assertRaises(RuntimeError):
+                    s.client._execute(req_unmon, {})
+                mock_classify.assert_not_called()
+                mock_link.assert_called_once_with(req_unmon.operation_id)
+
+    def test_iterator_closed_before_next_and_closed_mid_stream(self):
+        self._patch_session_metadata()
+        created_pollers: List[_FakePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            created_pollers.append(_FakePoller(client, **kw))
+            or created_pollers[-1]
+        )
+        inner_closed: List[str] = []
+
+        def _fake_stream(req, *a, **kw):
+            try:
+                yield "row-1"
+                yield "row-2"
+            finally:
+                inner_closed.append(req.operation_id)
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod},
+            ),
+            mock.patch(
+                "pyspark.sql.connect.client.core.SparkConnectClient._execute_and_fetch_as_iterator",
+                side_effect=_fake_stream,
+            ),
+        ):
+            s = self._create_local_session()
+            self.addCleanup(s._close_client)
+
+            # 1. Closed / dropped before first next() -> never began or leaked
+            req_drop = s.client._execute_plan_request_with_metadata()
+            it_drop = s.client._execute_and_fetch_as_iterator(req_drop, {})
+            it_drop.close()
+            self.assertEqual(created_pollers, [])
+            self.assertEqual(inner_closed, [])
+
+            # 2. Lazy SELECT SQL iterator skips monitoring too
+            req_lazy = s.client._execute_plan_request_with_metadata()
+            req_lazy.plan.command.sql_command.input.sql.query = "SELECT 1"
+            self.assertEqual(
+                list(s.client._execute_and_fetch_as_iterator(req_lazy, {})),
+                ["row-1", "row-2"],
+            )
+            self.assertEqual(created_pollers, [])
+
+            # 3. Closed mid-stream -> closes inner generator and reports CANCELLED
+            req_mid = s.client._execute_plan_request_with_metadata()
+            it_mid = s.client._execute_and_fetch_as_iterator(req_mid, {})
+            self.assertEqual(next(it_mid), "row-1")
+            poller = created_pollers[0]
+            self.assertIn(req_mid.operation_id, poller.active_ops)
+            it_mid.close()
+            self.assertIn(req_mid.operation_id, inner_closed)
+            self.assertEqual(
+                poller.finished, [(req_mid.operation_id, "CANCELLED")]
+            )
+            self.assertEqual(poller.active_ops, set())
+
+    def test_progress_handler_suppression_done_guard_and_resumption(self):
+        self._patch_session_metadata()
+        created_pollers: List[_FakePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            created_pollers.append(_FakePoller(client, **kw))
+            or created_pollers[-1]
+        )
+
+        bars: List[Any] = []
+
+        def _make_bar(**kw):
+            bar = mock.MagicMock(n=0, total=kw["total"])
+            bars.append(bar)
+            return bar
+
+        ManagedSparkSession._set_tqdm_factory(_make_bar)
+        self.addCleanup(ManagedSparkSession._set_tqdm_factory, None)
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod},
+            ),
+            mock.patch.dict(
+                "os.environ", {"MANAGED_SPARK_CONNECT_FORCE_PROGRESS_BAR": "1"}
+            ),
+        ):
+            s = self._create_local_session()
+            self.addCleanup(s._close_client)
+            self.assertTrue(s._cell_monitor_bridge.begin_operation("op-p"))
+            poller = created_pollers[0]
+            handler = s.client._progress_handlers[-1]
+
+            # 1. Start unmonitored/unsuppressed so tqdm bar opens
+            poller.is_supported = False
+            handler([StageInfo(1, 4, 1, 0, False)], 1, "op-p", False)
+            self.assertEqual(len(bars), 1)
+            self.assertFalse(bars[0].close.called)
+            self.assertEqual(poller.spark_tasks_seen, ["op-p"])
+
+            # 2. Suppression turns True -> open tqdm bar closes immediately
+            poller.is_supported = True
+            handler([StageInfo(1, 4, 2, 0, False)], 1, "op-p", False)
+            bars[0].close.assert_called_once()
+            self.assertEqual(len(poller.spark_tasks_seen), 2)
+
+            # 3. done=True does NOT record note_spark_tasks_seen after finish
+            handler([StageInfo(1, 4, 4, 0, True)], 0, "op-p", True)
+            self.assertEqual(len(poller.spark_tasks_seen), 2)
+
+            # 4. When fallback flips suppression to False, tqdm resumes cleanly
+            poller.is_supported = False
+            handler([StageInfo(1, 4, 3, 0, False)], 1, "op-p", False)
+            self.assertEqual(len(bars), 2)
 
     def test_ipython_extras_loads_and_unloads_cellmonitor_extension(self):
         from IPython.core.interactiveshell import InteractiveShell
         from google.cloud.managed_spark_connect import _ipython
 
-        fake_ext = types.ModuleType(
-            "managed_spark_cell_monitoring.spark_connect"
-        )
+        fake_ext = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
         unloaded: List[Any] = []
+        poller_created: List[Any] = []
 
         def _load_ext(ip):
             def cellmonitor(line=""):
                 return line
 
-            cellmonitor.__module__ = (
-                "managed_spark_cell_monitoring.spark_connect"
-            )
+            cellmonitor.__module__ = _cell_monitoring._CELL_MONITOR_EXTENSION
             ip.register_magic_function(
                 cellmonitor, magic_kind="line", magic_name="cellmonitor"
             )
@@ -378,6 +713,9 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
 
         fake_ext.load_ipython_extension = _load_ext  # type: ignore[attr-defined]
         fake_ext.unload_ipython_extension = _unload_ext  # type: ignore[attr-defined]
+        fake_ext.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            poller_created.append(client) or _FakePoller(client, **kw)
+        )
 
         ip = InteractiveShell.instance()
         self.addCleanup(InteractiveShell.clear_instance)
@@ -398,7 +736,7 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                     "managed_spark_cell_monitoring": types.ModuleType(
                         "managed_spark_cell_monitoring"
                     ),
-                    "managed_spark_cell_monitoring.spark_connect": fake_ext,
+                    _cell_monitoring._CELL_MONITOR_EXTENSION: fake_ext,
                     "google.colabsqlviz": None,
                     "google.cloud.managed_spark_magics": None,
                 },
@@ -413,6 +751,11 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             _ipython._get_or_create_config(ip).enable_extras = False
             self.assertEqual(unloaded, [ip])
             self.assertNotIn("cellmonitor", ip.magics_manager.magics["line"])
+
+            # Even though the module stays in sys.modules, a new bridge stays idle.
+            bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
+            self.assertFalse(bridge.begin_operation("op-after-disable"))
+            self.assertEqual(poller_created, [])
 
 
 if __name__ == "__main__":

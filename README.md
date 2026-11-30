@@ -9,7 +9,7 @@ requiring additional steps.
 
 For notebooks and interactive development, install with the `client` and
 `interactive` extras to get the lightweight `pyspark-client` package along with
-the interactive extras (`explore_dataframe()`, `%dpip`, `%%sparksql`):
+the interactive extras (`explore_dataframe()`, `%dpip`, `%%sparksql`, and `%cellmonitor` when `managed-spark-cell-monitoring` is installed):
 
 ```sh
 pip install 'google-cloud-spark-connect[client,interactive]'
@@ -215,6 +215,12 @@ up a few interactive conveniences:
   [google-colabsqlviz](https://pypi.org/project/google-colabsqlviz/) is injected
   into your notebook globals.
 - The [`%dpip` and `%%sparksql`](#bundled-magics) magics are loaded.
+- When `managed-spark-cell-monitoring` is installed separately (it is not pulled
+  in by the `interactive` extra; install e.g. `pip install 'managed-spark-cell-monitoring[connect]'`
+  or use a runtime image that pre-installs it), `%cellmonitor` is loaded
+  automatically. On supported Spark Connect runtimes it renders an inline cell
+  monitoring widget and suppresses the legacy per-operation links and `tqdm`
+  progress bars, falling back automatically on unsupported runtimes.
 
 ```python
 import google.cloud.managed_spark_connect  # extras load here
@@ -227,6 +233,8 @@ to provide. On import, a single line lists the extras that were loaded.
 The extras won't override anything you've already set up, for example if `explore_dataframe` is already present, or `%%sparksql` was loaded from somewhere else, it is left alone.
 
 #### Opting out
+
+To opt out of cell monitoring while keeping the other interactive extras, run `%cellmonitor off` (or set `MANAGED_SPARK_CELL_MONITORING_ENABLED=0` before starting the kernel). To disable all auto-loaded interactive extras:
 
 Set the environment variable before starting the kernel:
 
@@ -252,7 +260,7 @@ An explicit IPython setting takes precedence over the environment variable.
 ### Bundled Magics
 
 These are loaded with the interactive extras, or explicitly with
-`%load_ext google.cloud.managed_spark_magics`.
+`%load_ext google.cloud.managed_spark_magics` (and `%load_ext managed_spark_cell_monitoring.spark_connect` for `%cellmonitor`).
 
 #### `%dpip`
 

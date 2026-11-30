@@ -452,6 +452,28 @@ def _unload_extras_for_shell(ip: Any) -> None:
             state.loaded_extensions.discard(ext_name)
 
 
+def _is_extension_disabled_for_current_shell(ext_name: str) -> bool:
+    """Whether interactive extras were explicitly turned off for this shell."""
+    ip_mod = sys.modules.get("IPython")
+    get_ipython = getattr(ip_mod, "get_ipython", None)
+    if not callable(get_ipython):
+        return False
+    ip = get_ipython()
+    if ip is None:
+        return False
+    state = _SHELL_STATES.get(id(ip))
+    if state is None or state.shell is not ip:
+        return False
+    cfg = state.config_instance
+    if cfg is None or cfg.enable_extras:
+        return False
+    ext_mgr = getattr(ip, "extension_manager", None)
+    loaded = getattr(ext_mgr, "loaded", None)
+    if isinstance(loaded, (set, dict, list, tuple)) and ext_name in loaded:
+        return False
+    return True
+
+
 def _init_extras() -> None:
     """Initialize interactive extras on package import unless opted out."""
     ip = None

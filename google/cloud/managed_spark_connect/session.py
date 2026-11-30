@@ -2048,15 +2048,18 @@ class ManagedSparkSession(SparkSession):
         self._show_operation_links: Optional[bool] = show_operation_links
         self._show_progress_bar: Optional[bool] = show_progress_bar
         self._progress_bar_leave: Optional[bool] = progress_bar_leave
-        weak_ui_url = weakref.WeakMethod(self._get_session_spark_ui_url)
-        weak_fallback = weakref.WeakMethod(self._on_cell_monitor_fallback)
-        self._cell_monitor_poller = _cell_monitoring.SessionCellMonitorBridge(
+        weak_self = weakref.ref(self)
+        self._cell_monitor_bridge = _cell_monitoring.SessionCellMonitorBridge(
             self.client,
             spark_ui_url_getter=lambda: (
-                fn() if (fn := weak_ui_url()) is not None else ""
+                s._get_session_spark_ui_url()
+                if (s := weak_self()) is not None
+                else ""
             ),
             on_fallback=lambda op_ids: (
-                fn(op_ids) if (fn := weak_fallback()) is not None else None
+                s._on_cell_monitor_fallback(op_ids)
+                if (s := weak_self()) is not None
+                else None
             ),
         )
         # The _execute_and_fetch hooks stack in install order, innermost
@@ -2086,9 +2089,10 @@ class ManagedSparkSession(SparkSession):
 
         def execute_hook(inner):
             def _execute(req, *args, **kwargs):
+                bridge = self.__dict__.get("_cell_monitor_bridge")
                 monitored = False
                 if not self._sql_lazy_transformation(req):
-                    monitored = self._cell_monitor_poller.begin_operation(
+                    monitored = bridge is not None and bridge.begin_operation(
                         req.operation_id
                     )
                     if not monitored:
@@ -2103,8 +2107,8 @@ class ManagedSparkSession(SparkSession):
                         )
                     raise
                 finally:
-                    if monitored:
-                        self._cell_monitor_poller.finish_operation(
+                    if monitored and bridge is not None:
+                        bridge.finish_operation(
                             req.operation_id, outcome=outcome
                         )
 
@@ -2112,27 +2116,10 @@ class ManagedSparkSession(SparkSession):
 
         def execute_and_fetch_as_iterator_hook(inner):
             def _execute_and_fetch_as_iterator(req, *args, **kwargs):
-                monitored = False
-                if not self._sql_lazy_transformation(req):
-                    monitored = self._cell_monitor_poller.begin_operation(
-                        req.operation_id
-                    )
-                    if not monitored:
-                        self._display_operation_link(req.operation_id)
-                try:
-                    iterator = inner(req, *args, **kwargs)
-                except BaseException as exc:
-                    if monitored:
-                        self._cell_monitor_poller.finish_operation(
-                            req.operation_id,
-                            outcome=_cell_monitoring.classify_exception_outcome(
-                                exc
-                            ),
-                        )
-                    raise
-                if not monitored:
-                    return iterator
-                return self._wrap_monitored_iterator(iterator, req.operation_id)
+                bridge = self.__dict__.get("_cell_monitor_bridge")
+                if bridge is None or self._sql_lazy_transformation(req):
+                    return inner(req, *args, **kwargs)
+                return self._monitored_stream(bridge, inner, req, args, kwargs)
 
             return _execute_and_fetch_as_iterator
 
@@ -2221,11 +2208,11 @@ class ManagedSparkSession(SparkSession):
                 total_tasks += stage.num_tasks
                 completed_tasks += stage.num_completed_tasks
 
-            poller = self.__dict__.get("_cell_monitor_poller")
-            if poller is not None:
-                if total_tasks > 0:
-                    poller.note_spark_tasks_seen(operation_id)
-                if poller.should_suppress_progress_bar(operation_id):
+            bridge = self.__dict__.get("_cell_monitor_bridge")
+            if bridge is not None:
+                if total_tasks > 0 and not done:
+                    bridge.note_spark_tasks_seen(operation_id)
+                if bridge.should_suppress_progress_bar(operation_id):
                     self._close_progress_bar(
                         operation_id, reason="cell_monitor"
                     )
@@ -2381,18 +2368,28 @@ class ManagedSparkSession(SparkSession):
         except AttributeError:
             return False
 
-    def _wrap_monitored_iterator(self, iterator, operation_id: str):
+    def _monitored_stream(
+        self,
+        bridge: _cell_monitoring.SessionCellMonitorBridge,
+        inner: Any,
+        req: Any,
+        args: Any,
+        kwargs: Any,
+    ):
+        """Starts monitoring lazily on first iteration so unconsumed generators never leak."""
+        if not bridge.begin_operation(req.operation_id):
+            self._display_operation_link(req.operation_id)
+            yield from inner(req, *args, **kwargs)
+            return
         outcome = "CANCELLED"
         try:
-            yield from iterator
+            yield from inner(req, *args, **kwargs)
             outcome = "SUCCEEDED"
         except BaseException as exc:
             outcome = _cell_monitoring.classify_exception_outcome(exc)
             raise
         finally:
-            poller = self.__dict__.get("_cell_monitor_poller")
-            if poller is not None:
-                poller.finish_operation(operation_id, outcome=outcome)
+            bridge.finish_operation(req.operation_id, outcome=outcome)
 
     def _get_session_spark_ui_url(self) -> str:
         if (
@@ -2408,6 +2405,11 @@ class ManagedSparkSession(SparkSession):
         return ""
 
     def _on_cell_monitor_fallback(self, operation_ids: List[str]) -> None:
+        """Displays suppressed operation links when cell monitoring falls back.
+
+        `managed_spark_cell_monitoring` invokes this under the originating cell's
+        `display_context` so HTML links route to the right notebook cell output.
+        """
         for op_id in operation_ids:
             self._display_operation_link(op_id)
 
@@ -2420,16 +2422,13 @@ class ManagedSparkSession(SparkSession):
         links = _session_links(
             self._region, self._project_id, self._active_s8s_session_id
         )
-        ssui_url = (
-            f"{_MANAGED_SPARK_SESSIONS_BASE_URL}/{self._region}/"
-            f"{self._active_s8s_session_id}/sparkApplications/applications"
-            f"?project={self._project_id}"
-        )
+        ssui_url = self._get_session_spark_ui_url()
+        extra_links = [("Spark UI ↗", ssui_url)] if ssui_url else None
         return _status_line_html(
             "<b>Spark Connect</b>",
             self._active_s8s_session_id,
             links,
-            extra_links=[("Spark UI ↗", ssui_url)],
+            extra_links=extra_links,
         )
 
     def _display_operation_link(self, operation_id: str):
@@ -2615,9 +2614,6 @@ class ManagedSparkSession(SparkSession):
         # stop() the GC may run that on any thread, including a
         # ReleaseExecute pool worker, where shutting the shared release pool
         # down fails half-way and leaves it unusable for the whole process.
-        poller = self.__dict__.get("_cell_monitor_poller")
-        if poller is not None:
-            poller.close()
         if self.__dict__.get("_client_closed"):
             return
         super().__del__()
@@ -2641,9 +2637,9 @@ class ManagedSparkSession(SparkSession):
                 logger.debug(
                     "Failed to close the StreamingQueryManager", exc_info=True
                 )
-        poller = self.__dict__.get("_cell_monitor_poller")
-        if poller is not None:
-            poller.close()
+        bridge = self.__dict__.get("_cell_monitor_bridge")
+        if bridge is not None:
+            bridge.close()
         try:
             client.close()
         except Exception:

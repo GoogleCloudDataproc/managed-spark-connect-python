@@ -14,50 +14,79 @@
 """Thin lifecycle bridge to `managed_spark_cell_monitoring.spark_connect`."""
 
 import logging
+import re
 import sys
 import threading
 from typing import Any, Callable, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_CELL_MONITOR_EXTENSION = "managed_spark_cell_monitoring.spark_connect"
+# Match structured cancellation tokens (brackets, parens, or error prefixes),
+# avoiding false positives on user SQL echoed inside quotes (e.g. "'OPERATION_CANCELED'").
+_CANCELLED_MSG_RE = re.compile(
+    r"(?:\[|\(|:\s+|^)(?:OPERATION_CANCELED|JOB_CANCELLED)\b"
+)
+
 
 def classify_exception_outcome(exc: BaseException) -> str:
     """Classifies an `ExecutePlan` exception into `CANCELLED` or `FAILED`."""
-    try:
-        if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (KeyboardInterrupt, GeneratorExit)):
             return "CANCELLED"
-
-        seen: set[int] = set()
-        cur: Optional[BaseException] = exc
-        while cur is not None and id(cur) not in seen:
-            seen.add(id(cur))
+        try:
             code_fn = getattr(cur, "code", None)
             if callable(code_fn):
-                try:
-                    code = code_fn()
-                    if getattr(code, "name", None) == "CANCELLED":
-                        return "CANCELLED"
-                except Exception:
-                    pass
+                code = code_fn()
+                if getattr(code, "name", None) == "CANCELLED":
+                    return "CANCELLED"
+        except Exception:
+            pass
+        try:
             grpc_code = getattr(cur, "grpc_status_code", None)
             if getattr(grpc_code, "name", None) == "CANCELLED":
                 return "CANCELLED"
-            err_cls_fn = getattr(cur, "getErrorClass", None)
-            if callable(err_cls_fn):
-                try:
-                    err_cls = err_cls_fn() or ""
-                    if "CANCELED" in err_cls or "CANCELLED" in err_cls:
-                        return "CANCELLED"
-                except Exception:
-                    pass
-            msg = str(cur)
-            if "OPERATION_CANCELED" in msg or "JOB_CANCELLED" in msg:
+        except Exception:
+            pass
+        try:
+            cond_fn = getattr(cur, "getCondition", None) or getattr(
+                cur, "getErrorClass", None
+            )
+            if callable(cond_fn):
+                cond = cond_fn() or ""
+                if "CANCELED" in cond or "CANCELLED" in cond:
+                    return "CANCELLED"
+        except Exception:
+            pass
+        try:
+            if _CANCELLED_MSG_RE.search(str(cur)):
                 return "CANCELLED"
-            cur = cur.__cause__ or cur.__context__
-    except BaseException:
-        pass
+        except Exception:
+            pass
+        try:
+            cur = getattr(cur, "__cause__", None) or getattr(
+                cur, "__context__", None
+            )
+        except Exception:
+            break
 
     return "FAILED"
+
+
+def _disabled_by_ipython_extras() -> bool:
+    ipython_mod = sys.modules.get("google.cloud.managed_spark_connect._ipython")
+    checker = getattr(
+        ipython_mod, "_is_extension_disabled_for_current_shell", None
+    )
+    if callable(checker):
+        try:
+            return bool(checker(_CELL_MONITOR_EXTENSION))
+        except Exception:
+            return False
+    return False
 
 
 class SessionCellMonitorBridge:
@@ -80,26 +109,22 @@ class SessionCellMonitorBridge:
         self._lock = threading.Lock()
         self._poller: Any = None
         self._closed = False
-
-    @property
-    def is_supported(self) -> bool:
-        poller = self._poller
-        if poller is None:
-            return True
-        return bool(getattr(poller, "is_supported", True))
+        self._factory_failed = False
 
     def _resolve_poller(self) -> Any:
         poller = self._poller
-        if poller is not None or self._closed:
+        if poller is not None or self._closed or self._factory_failed:
             return poller
-        mod = sys.modules.get("managed_spark_cell_monitoring.spark_connect")
+        if _disabled_by_ipython_extras():
+            return None
+        mod = sys.modules.get(_CELL_MONITOR_EXTENSION)
         if mod is None:
             return None
         factory = getattr(mod, "create_session_poller", None)
         if not callable(factory):
             return None
         with self._lock:
-            if self._closed:
+            if self._closed or self._factory_failed or self._client is None:
                 return None
             if self._poller is None:
                 try:
@@ -109,6 +134,7 @@ class SessionCellMonitorBridge:
                         on_fallback=self._on_fallback,
                     )
                 except Exception:
+                    self._factory_failed = True
                     logger.debug(
                         "Failed creating Spark Connect cell monitor poller",
                         exc_info=True,
@@ -117,7 +143,7 @@ class SessionCellMonitorBridge:
             return self._poller
 
     def begin_operation(self, operation_id: Optional[str]) -> bool:
-        if not operation_id or self._closed:
+        if not operation_id or self._closed or _disabled_by_ipython_extras():
             return False
         poller = self._resolve_poller()
         if poller is None:
@@ -144,8 +170,6 @@ class SessionCellMonitorBridge:
             return
         try:
             poller.finish_operation(operation_id, outcome=outcome)
-        except TypeError:
-            poller.finish_operation(operation_id)
         except Exception:
             logger.debug(
                 "Error in cell monitor finish_operation(%s)",
@@ -168,7 +192,12 @@ class SessionCellMonitorBridge:
 
     def should_suppress_progress_bar(self, operation_id: Optional[str]) -> bool:
         poller = self._poller
-        if poller is None or not operation_id or self._closed:
+        if (
+            poller is None
+            or not operation_id
+            or self._closed
+            or _disabled_by_ipython_extras()
+        ):
             return False
         try:
             return bool(poller.should_suppress_progress_bar(operation_id))
@@ -182,6 +211,7 @@ class SessionCellMonitorBridge:
             self._closed = True
             poller = self._poller
             self._poller = None
+            self._client = None
             self._spark_ui_url_getter = None
             self._on_fallback = None
         if poller is not None:
