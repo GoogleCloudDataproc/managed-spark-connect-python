@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.1](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.3.0...v2.3.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **session:** support REST transport for Dataproc control plane ([#241](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/241)) ([6002ec4](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/6002ec44f5d5c887a1e17451629afa1f6ffb6399))
+
 ## [2.3.0](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.2.0...v2.3.0) (2026-11-19)
 
 
