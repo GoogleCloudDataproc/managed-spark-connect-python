@@ -2089,12 +2089,16 @@ class ManagedSparkSession(SparkSession):
 
         def execute_hook(inner):
             def _execute(req, *args, **kwargs):
+                operation_id = req.operation_id
+                is_lazy_sql = self._sql_lazy_transformation(req)
                 bridge = self.__dict__.get("_cell_monitor_bridge")
-                monitored = bridge is not None and bridge.begin_operation(
-                    req.operation_id
+                monitored = (
+                    not is_lazy_sql
+                    and bridge is not None
+                    and bridge.begin_operation(operation_id)
                 )
-                if not monitored and not self._sql_lazy_transformation(req):
-                    self._display_operation_link(req.operation_id)
+                if not monitored and not is_lazy_sql:
+                    self._display_operation_link(operation_id)
                 outcome = "SUCCEEDED"
                 try:
                     return inner(req, *args, **kwargs)
@@ -2106,18 +2110,18 @@ class ManagedSparkSession(SparkSession):
                     raise
                 finally:
                     if monitored and bridge is not None:
-                        bridge.finish_operation(
-                            req.operation_id, outcome=outcome
-                        )
+                        bridge.finish_operation(operation_id, outcome=outcome)
 
             return _execute
 
         def execute_and_fetch_as_iterator_hook(inner):
             def _execute_and_fetch_as_iterator(req, *args, **kwargs):
+                operation_id = req.operation_id
+                is_lazy_sql = self._sql_lazy_transformation(req)
                 bridge = self.__dict__.get("_cell_monitor_bridge")
-                if bridge is None:
-                    if not self._sql_lazy_transformation(req):
-                        self._display_operation_link(req.operation_id)
+                if bridge is None or is_lazy_sql:
+                    if not is_lazy_sql:
+                        self._display_operation_link(operation_id)
                     return inner(req, *args, **kwargs)
                 return self._monitored_stream(bridge, inner, req, args, kwargs)
 
@@ -2377,9 +2381,11 @@ class ManagedSparkSession(SparkSession):
         kwargs: Any,
     ):
         """Starts monitoring lazily on first iteration so unconsumed generators never leak."""
-        if not bridge.begin_operation(req.operation_id):
-            if not self._sql_lazy_transformation(req):
-                self._display_operation_link(req.operation_id)
+        operation_id = req.operation_id
+        is_lazy_sql = self._sql_lazy_transformation(req)
+        if is_lazy_sql or not bridge.begin_operation(operation_id):
+            if not is_lazy_sql:
+                self._display_operation_link(operation_id)
             yield from inner(req, *args, **kwargs)
             return
         outcome = "CANCELLED"
@@ -2390,7 +2396,7 @@ class ManagedSparkSession(SparkSession):
             outcome = _cell_monitoring.classify_exception_outcome(exc)
             raise
         finally:
-            bridge.finish_operation(req.operation_id, outcome=outcome)
+            bridge.finish_operation(operation_id, outcome=outcome)
 
     def _get_session_spark_ui_url(self) -> str:
         if (

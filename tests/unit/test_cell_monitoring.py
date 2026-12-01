@@ -555,6 +555,8 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 raise RuntimeError("execute failed")
             if mode == "cancel":
                 raise _FakeRpcError(grpc.StatusCode.CANCELLED, "user aborted")
+            if mode == "mutate":
+                req.operation_id = "mutated-in-inner"
             return "exec-ok"
 
         with (
@@ -602,22 +604,34 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 )
                 mock_link.assert_not_called()
 
-                # 2. Monitored SQL SELECT and DML both report begin/finish
+                # 2. Lazy SQL SELECT skips monitoring; eager DML + mutated op_id pair cleanly
                 lazy_req = s.client._execute_plan_request_with_metadata()
                 lazy_req.plan.command.sql_command.input.sql.query = (
                     "SELECT * FROM tbl"
                 )
+                self.assertEqual(s.client._execute(lazy_req, {}), "exec-ok")
+                self.assertNotIn(lazy_req.operation_id, poller.begun)
+
                 dml_req = s.client._execute_plan_request_with_metadata()
                 dml_req.plan.command.sql_command.input.sql.query = (
-                    "INSERT INTO dst SELECT * FROM src"
+                    "INSERT INTO test_table_2 VALUES (1)"
                 )
-                for sql_req in (lazy_req, dml_req):
-                    self.assertEqual(s.client._execute(sql_req, {}), "exec-ok")
-                    self.assertIn(sql_req.operation_id, poller.begun)
-                    self.assertEqual(
-                        poller.finished[-1],
-                        (sql_req.operation_id, "SUCCEEDED"),
-                    )
+                self.assertEqual(s.client._execute(dml_req, {}), "exec-ok")
+                self.assertIn(dml_req.operation_id, poller.begun)
+                self.assertEqual(
+                    poller.finished[-1],
+                    (dml_req.operation_id, "SUCCEEDED"),
+                )
+
+                req_mutate = s.client._execute_plan_request_with_metadata()
+                orig_mutate_id = req_mutate.operation_id
+                modes_by_op[orig_mutate_id] = "mutate"
+                self.assertEqual(s.client._execute(req_mutate, {}), "exec-ok")
+                self.assertIn(orig_mutate_id, poller.begun)
+                self.assertEqual(
+                    poller.finished[-1], (orig_mutate_id, "SUCCEEDED")
+                )
+                self.assertEqual(poller.active_ops, set())
                 mock_link.assert_not_called()
 
                 # 3. Unmonitored _execute(): skips classification; gates link
@@ -656,12 +670,17 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
         )
         inner_closed: List[str] = []
 
+        mutate_ops: set[str] = set()
+
         def _fake_stream(req, *a, **kw):
+            op_id = req.operation_id
+            if op_id in mutate_ops:
+                req.operation_id = "mutated-stream-id"
             try:
                 yield "row-1"
                 yield "row-2"
             finally:
-                inner_closed.append(req.operation_id)
+                inner_closed.append(op_id)
 
         with (
             mock.patch.dict(
@@ -683,18 +702,31 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             self.assertEqual(created_pollers, [])
             self.assertEqual(inner_closed, [])
 
-            # 2. Monitored SQL iterator runs monitoring; unmonitored gates link
+            # 2. Lazy SQL iterator skips monitoring; eager DML monitors and unmonitored gates link
             req_lazy = s.client._execute_plan_request_with_metadata()
             req_lazy.plan.command.sql_command.input.sql.query = "SELECT 1"
+            with mock.patch.object(s, "_display_operation_link") as mock_link:
+                self.assertEqual(
+                    list(s.client._execute_and_fetch_as_iterator(req_lazy, {})),
+                    ["row-1", "row-2"],
+                )
+                mock_link.assert_not_called()
+            self.assertEqual(created_pollers, [])
+
+            req_dml = s.client._execute_plan_request_with_metadata()
+            req_dml.plan.command.sql_command.input.sql.query = (
+                "INSERT INTO test_table_2 VALUES (1)"
+            )
+            orig_dml_id = req_dml.operation_id
+            mutate_ops.add(orig_dml_id)
             self.assertEqual(
-                list(s.client._execute_and_fetch_as_iterator(req_lazy, {})),
+                list(s.client._execute_and_fetch_as_iterator(req_dml, {})),
                 ["row-1", "row-2"],
             )
             poller = created_pollers[0]
-            self.assertEqual(poller.begun, [req_lazy.operation_id])
-            self.assertEqual(
-                poller.finished, [(req_lazy.operation_id, "SUCCEEDED")]
-            )
+            self.assertEqual(poller.begun, [orig_dml_id])
+            self.assertEqual(poller.finished, [(orig_dml_id, "SUCCEEDED")])
+            self.assertEqual(poller.active_ops, set())
 
             with mock.patch.object(s, "_display_operation_link") as mock_link:
                 poller.is_supported = False
