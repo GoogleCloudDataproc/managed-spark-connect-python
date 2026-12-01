@@ -29,7 +29,13 @@ from ..instrumentation._grpc import _StreamingCall
 
 logger = logging.getLogger(__name__)
 
-_UNGUARDED_METHOD_SUFFIXES = ("/ReleaseExecute", "/ReleaseSession")
+_UNGUARDED_METHOD_SUFFIXES = (
+    "/ReleaseExecute",
+    "/ReleaseSession",
+    # Background cell-monitoring polls must run alongside active ExecutePlan
+    # streams without triggering control-plane liveness checks.
+    "/GetStatus",
+)
 _GUARD_MODE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "msc_guard_mode", default="direct"
 )
