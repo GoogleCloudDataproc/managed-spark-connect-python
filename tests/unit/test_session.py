@@ -2789,6 +2789,10 @@ class ManagedSparkConnectClientTest(unittest.TestCase):
             "WITH cte1 AS (SELECT ') AS INSERT' AS s), cte2(x) AS (SELECT 1) (SELECT * FROM cte1)",
             "WITH `select_cte` AS (SELECT 1) VALUES (1)",
             'WITH "select_cte" AS (SELECT 1) VALUES (1)',
+            "WITH cte (SELECT 1) SELECT * FROM cte",
+            "WITH cte(a) (SELECT 1) SELECT * FROM cte",
+            r"WITH cte AS (SELECT r'C:\temp\' AS p) SELECT * FROM cte",
+            "WITH cte1 AS (SELECT 1) (WITH cte2 AS (SELECT 2) SELECT * FROM cte1, cte2)",
         ]
         for query in lazy_queries:
             with self.subTest(lazy=query):
@@ -2814,6 +2818,11 @@ class ManagedSparkConnectClientTest(unittest.TestCase):
             "WITH cte AS (SELECT 1), cte2(a) AS (SELECT 2) MERGE INTO tgt USING cte2 ON tgt.a = cte2.a WHEN MATCHED THEN DELETE",
             "WITH cte AS (SELECT 1) UPDATE tgt SET a = 1 WHERE EXISTS (SELECT 1 FROM cte)",
             "WITH cte AS (SELECT 1) DELETE FROM tgt WHERE id IN (SELECT id FROM cte)",
+            "FROM src INSERT INTO dst SELECT *",
+            "FROM src INSERT OVERWRITE TABLE dst SELECT *",
+            "FROM src INSERT OVERWRITE DIRECTORY '/tmp/out' SELECT *",
+            "WITH cte AS (SELECT 1) FROM cte INSERT INTO dst SELECT *",
+            r"WITH cte AS (SELECT r'a\' AS p, 'b) SELECT 1' AS q) INSERT INTO dst SELECT * FROM cte",
             "-- comment only\n/* also comment */",
             "",
         ]

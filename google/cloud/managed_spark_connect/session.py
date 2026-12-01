@@ -799,7 +799,7 @@ def _session_state_attrs(session: Any) -> Dict[str, Any]:
     return attrs
 
 
-_LAZY_SQL_KEYWORDS = frozenset({"select", "values", "table", "from"})
+_LAZY_SQL_KEYWORDS = frozenset({"select", "values", "table"})
 
 
 def _skip_sql_ws_and_comments(sql: str, pos: int) -> int:
@@ -848,6 +848,11 @@ def _next_sql_token(sql: str, pos: int) -> Tuple[Optional[str], int]:
             else:
                 pos += 1
         return sql[start:pos], pos
+    if ch in ("r", "R") and pos + 1 < n and sql[pos + 1] in ("'", '"'):
+        quote = sql[pos + 1]
+        end = sql.find(quote, pos + 2)
+        end = n if end == -1 else end + 1
+        return sql[pos:end], end
     if ch.isalpha() or ch == "_":
         end = pos + 1
         while end < n and (sql[end].isalnum() or sql[end] == "_"):
@@ -870,54 +875,86 @@ def _skip_sql_parens(sql: str, pos: int) -> Optional[int]:
     return pos
 
 
-def _is_lazy_sql_query(query: str) -> bool:
-    """Whether a SQL statement is a lazy query rather than eager DML/DDL."""
-    tok, pos = _next_sql_token(query, 0)
-    while tok == "(":
-        tok, pos = _next_sql_token(query, pos)
-    if tok is None:
-        return False
-    kw = tok.lower()
-    if kw in _LAZY_SQL_KEYWORDS:
-        return True
-    if kw != "with":
-        return False
-
+def _is_lazy_from_statement(query: str, pos: int) -> bool:
+    """Return False if a FROM statement has a top-level INSERT INTO/OVERWRITE."""
     tok, pos = _next_sql_token(query, pos)
-    if tok is not None and tok.lower() == "recursive":
-        tok, pos = _next_sql_token(query, pos)
-
     while tok is not None:
-        if not (
-            tok.startswith(("`", '"')) or tok[0].isalpha() or tok[0] == "_"
-        ):
-            return False
-        tok, pos = _next_sql_token(query, pos)
         if tok == "(":
             next_pos = _skip_sql_parens(query, pos)
             if next_pos is None:
                 return False
             tok, pos = _next_sql_token(query, next_pos)
-        if tok is None or tok.lower() != "as":
-            return False
-        tok, pos = _next_sql_token(query, pos)
-        if tok is not None and tok.lower() == "not":
-            tok, pos = _next_sql_token(query, pos)
-        if tok is not None and tok.lower() == "materialized":
-            tok, pos = _next_sql_token(query, pos)
-        if tok != "(":
-            return False
-        next_pos = _skip_sql_parens(query, pos)
-        if next_pos is None:
-            return False
-        tok, pos = _next_sql_token(query, next_pos)
-        if tok == ",":
-            tok, pos = _next_sql_token(query, pos)
             continue
+        if tok.lower() == "insert":
+            next_tok, pos = _next_sql_token(query, pos)
+            if next_tok is not None and next_tok.lower() in (
+                "into",
+                "overwrite",
+            ):
+                return False
+            tok = next_tok
+            continue
+        tok, pos = _next_sql_token(query, pos)
+    return True
+
+
+def _is_lazy_sql_query(query: str) -> bool:
+    """Whether a SQL statement is a lazy query rather than eager DML/DDL."""
+    tok, pos = _next_sql_token(query, 0)
+    while True:
         while tok == "(":
             tok, pos = _next_sql_token(query, pos)
-        return tok is not None and tok.lower() in _LAZY_SQL_KEYWORDS
-    return False
+        if tok is None:
+            return False
+        kw = tok.lower()
+        if kw in _LAZY_SQL_KEYWORDS:
+            return True
+        if kw == "from":
+            return _is_lazy_from_statement(query, pos)
+        if kw != "with":
+            return False
+
+        tok, pos = _next_sql_token(query, pos)
+        if tok is not None and tok.lower() == "recursive":
+            tok, pos = _next_sql_token(query, pos)
+
+        while True:
+            if tok is None or not (
+                tok.startswith(("`", '"')) or tok[0].isalpha() or tok[0] == "_"
+            ):
+                return False
+            tok, pos = _next_sql_token(query, pos)
+            had_paren = False
+            if tok == "(":
+                next_pos = _skip_sql_parens(query, pos)
+                if next_pos is None:
+                    return False
+                tok, pos = _next_sql_token(query, next_pos)
+                had_paren = True
+            if tok is not None and tok.lower() == "as":
+                tok, pos = _next_sql_token(query, pos)
+                if tok is not None and tok.lower() == "not":
+                    tok, pos = _next_sql_token(query, pos)
+                if tok is not None and tok.lower() == "materialized":
+                    tok, pos = _next_sql_token(query, pos)
+                if tok != "(":
+                    return False
+                next_pos = _skip_sql_parens(query, pos)
+                if next_pos is None:
+                    return False
+                tok, pos = _next_sql_token(query, next_pos)
+            elif tok == "(":
+                next_pos = _skip_sql_parens(query, pos)
+                if next_pos is None:
+                    return False
+                tok, pos = _next_sql_token(query, next_pos)
+            elif not had_paren:
+                return False
+
+            if tok == ",":
+                tok, pos = _next_sql_token(query, pos)
+                continue
+            break
 
 
 class ManagedSparkSession(SparkSession):

@@ -612,16 +612,20 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                 self.assertEqual(s.client._execute(lazy_req, {}), "exec-ok")
                 self.assertNotIn(lazy_req.operation_id, poller.begun)
 
-                dml_req = s.client._execute_plan_request_with_metadata()
-                dml_req.plan.command.sql_command.input.sql.query = (
-                    "INSERT INTO test_table_2 VALUES (1)"
-                )
-                self.assertEqual(s.client._execute(dml_req, {}), "exec-ok")
-                self.assertIn(dml_req.operation_id, poller.begun)
-                self.assertEqual(
-                    poller.finished[-1],
-                    (dml_req.operation_id, "SUCCEEDED"),
-                )
+                for eager_sql in (
+                    "INSERT INTO test_table_2 VALUES (1)",
+                    "INSERT INTO dst SELECT * FROM src",
+                    "CREATE TABLE dst AS SELECT * FROM src",
+                    "FROM src INSERT INTO dst SELECT *",
+                ):
+                    dml_req = s.client._execute_plan_request_with_metadata()
+                    dml_req.plan.command.sql_command.input.sql.query = eager_sql
+                    self.assertEqual(s.client._execute(dml_req, {}), "exec-ok")
+                    self.assertIn(dml_req.operation_id, poller.begun)
+                    self.assertEqual(
+                        poller.finished[-1],
+                        (dml_req.operation_id, "SUCCEEDED"),
+                    )
 
                 req_mutate = s.client._execute_plan_request_with_metadata()
                 orig_mutate_id = req_mutate.operation_id
