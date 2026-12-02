@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.4.0](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.3.1...v2.4.0) (2026-12-02)
+
+
+### Features
+
+* integrate ManagedSparkSession with Spark Connect cell monitoring ([#237](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/237)) ([cdbe7c5](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/cdbe7c5ef39f616f19eb51bae6e2a981d5469dee))
+* **packaging:** include managed-spark-cell-monitoring in interactive extra ([#246](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/246)) ([f8d5f6e](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/f8d5f6eddfe3d9e92c1b2d6c17e2be3a2a42d41e))
+
+
+### Bug Fixes
+
+* classify SQL DML/CTAS queries as eager in _sql_lazy_transformation ([#244](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/244)) ([b21a663](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/b21a6635bc24630c3f36ae13ef6f445cb643b4d8))
+* **resilience:** cut silent streams before server detach timeout and clarify OPERATION_ABANDONED ([#238](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/238)) ([c08191d](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/c08191d4f85641d8ec23fb2307006d4e44d0f5e4))
+
 ## [2.3.1](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.3.0...v2.3.1) (2026-11-30)
 
 
