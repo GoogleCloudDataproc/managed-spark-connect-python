@@ -880,19 +880,24 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             handler([StageInfo(1, 4, 4, 0, True)], 0, "op-p", True)
             bars[1].close.assert_called_once()
 
-    def test_ipython_extras_loads_and_unloads_cellmonitor_extension(self):
+    def _setup_fake_cellmonitor_shell(self):
         from IPython.core.interactiveshell import InteractiveShell
         from google.cloud.managed_spark_connect import _ipython
 
         fake_ext = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        loaded: List[Any] = []
         unloaded: List[Any] = []
         poller_created: List[Any] = []
 
         def _load_ext(ip):
+            loaded.append(ip)
+
             def cellmonitor(line=""):
                 return line
 
-            cellmonitor.__module__ = _cell_monitoring._CELL_MONITOR_EXTENSION
+            # Match the real package where register_cellmonitor_magic lives on
+            # managed_spark_cell_monitoring rather than .spark_connect.
+            cellmonitor.__module__ = "managed_spark_cell_monitoring"
             ip.register_magic_function(
                 cellmonitor, magic_kind="line", magic_name="cellmonitor"
             )
@@ -905,20 +910,23 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
         fake_ext.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
             poller_created.append(client) or _FakePoller(client, **kw)
         )
+        fake_ext.__spec__ = types.SimpleNamespace(  # type: ignore[attr-defined]
+            name=fake_ext.__name__, _initializing=False
+        )
 
         ip = InteractiveShell.instance()
         self.addCleanup(InteractiveShell.clear_instance)
         self.addCleanup(_ipython._SHELL_STATES.clear)
         _ipython._SHELL_STATES.clear()
         ip.magics_manager.magics.get("line", {}).pop("cellmonitor", None)
-
-        spec = types.SimpleNamespace(
-            name=fake_ext.__name__, _initializing=False
+        ip.extension_manager.loaded.discard(
+            _cell_monitoring._CELL_MONITOR_EXTENSION
         )
-        fake_ext.__spec__ = spec  # type: ignore[attr-defined]
+        return ip, fake_ext, loaded, unloaded, poller_created
 
-        stdout_buf = io.StringIO()
-        with (
+    @staticmethod
+    def _patch_cellmonitor_env(ip, fake_ext, stdout_buf):
+        return (
             mock.patch.dict(
                 sys.modules,
                 {
@@ -932,8 +940,21 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             ),
             mock.patch("IPython.get_ipython", return_value=ip),
             mock.patch("sys.stdout", stdout_buf),
-        ):
+        )
+
+    def test_ipython_extras_loads_and_unloads_cellmonitor_extension(self):
+        from google.cloud.managed_spark_connect import _ipython
+
+        ip, fake_ext, loaded, unloaded, poller_created = (
+            self._setup_fake_cellmonitor_shell()
+        )
+        stdout_buf = io.StringIO()
+        p_mods, p_get_ip, p_stdout = self._patch_cellmonitor_env(
+            ip, fake_ext, stdout_buf
+        )
+        with p_mods, p_get_ip, p_stdout:
             _ipython._init_extras()
+            self.assertEqual(loaded, [ip])
             self.assertIn("%cellmonitor", stdout_buf.getvalue())
             self.assertIn("cellmonitor", ip.magics_manager.magics["line"])
 
@@ -945,6 +966,116 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
             self.assertFalse(bridge.begin_operation("op-after-disable"))
             self.assertEqual(poller_created, [])
+
+            # Re-enabling extras reloads the extension and restores %cellmonitor.
+            _ipython._get_or_create_config(ip).enable_extras = True
+            self.assertEqual(loaded, [ip, ip])
+            self.assertIn("cellmonitor", ip.magics_manager.magics["line"])
+
+    def test_ipython_extras_loads_hooks_when_cellmonitor_magic_preexists(self):
+        from google.cloud.managed_spark_connect import _ipython
+
+        ip, fake_ext, loaded, unloaded, _ = self._setup_fake_cellmonitor_shell()
+
+        def preexisting_cellmonitor(line=""):
+            return f"classic:{line}"
+
+        ip.register_magic_function(
+            preexisting_cellmonitor, magic_kind="line", magic_name="cellmonitor"
+        )
+        registered_fn = ip.magics_manager.magics["line"]["cellmonitor"]
+
+        stdout_buf = io.StringIO()
+        p_mods, p_get_ip, p_stdout = self._patch_cellmonitor_env(
+            ip, fake_ext, stdout_buf
+        )
+        with p_mods, p_get_ip, p_stdout:
+            _ipython._init_extras()
+            # Extension still loads to attach hooks, while preserving the magic.
+            self.assertEqual(loaded, [ip])
+            self.assertNotIn("%cellmonitor", stdout_buf.getvalue())
+            self.assertIs(
+                ip.magics_manager.magics["line"]["cellmonitor"], registered_fn
+            )
+
+            _ipython._get_or_create_config(ip).enable_extras = False
+            self.assertEqual(unloaded, [ip])
+            self.assertIs(
+                ip.magics_manager.magics["line"]["cellmonitor"], registered_fn
+            )
+
+            _ipython._get_or_create_config(ip).enable_extras = True
+            self.assertEqual(loaded, [ip, ip])
+            self.assertIs(
+                ip.magics_manager.magics["line"]["cellmonitor"], registered_fn
+            )
+
+    def test_ipython_extras_reloads_after_user_overwrites_cellmonitor_magic(
+        self,
+    ):
+        from google.cloud.managed_spark_connect import _ipython
+
+        ip, fake_ext, loaded, unloaded, _ = self._setup_fake_cellmonitor_shell()
+        stdout_buf = io.StringIO()
+        p_mods, p_get_ip, p_stdout = self._patch_cellmonitor_env(
+            ip, fake_ext, stdout_buf
+        )
+        with p_mods, p_get_ip, p_stdout:
+            _ipython._init_extras()
+            self.assertEqual(loaded, [ip])
+
+            def custom_cellmonitor(line=""):
+                return f"custom:{line}"
+
+            ip.register_magic_function(
+                custom_cellmonitor, magic_kind="line", magic_name="cellmonitor"
+            )
+            custom_fn = ip.magics_manager.magics["line"]["cellmonitor"]
+
+            _ipython._get_or_create_config(ip).enable_extras = False
+            self.assertEqual(unloaded, [ip])
+            self.assertIs(
+                ip.magics_manager.magics["line"]["cellmonitor"], custom_fn
+            )
+
+            _ipython._get_or_create_config(ip).enable_extras = True
+            self.assertEqual(loaded, [ip, ip])
+            self.assertIs(
+                ip.magics_manager.magics["line"]["cellmonitor"], custom_fn
+            )
+
+    def test_ipython_extras_preserves_preloaded_cellmonitor_extension(self):
+        from google.cloud.managed_spark_connect import _ipython
+
+        ip, fake_ext, loaded, unloaded, poller_created = (
+            self._setup_fake_cellmonitor_shell()
+        )
+        stdout_buf = io.StringIO()
+        p_mods, p_get_ip, p_stdout = self._patch_cellmonitor_env(
+            ip, fake_ext, stdout_buf
+        )
+        with p_mods, p_get_ip, p_stdout:
+            ip.extension_manager.load_extension(
+                _cell_monitoring._CELL_MONITOR_EXTENSION
+            )
+            self.assertEqual(loaded, [ip])
+
+            _ipython._init_extras()
+            self.assertEqual(loaded, [ip])
+            self.assertNotIn("%cellmonitor", stdout_buf.getvalue())
+
+            _ipython._get_or_create_config(ip).enable_extras = False
+            self.assertEqual(unloaded, [])
+            self.assertIn(
+                _cell_monitoring._CELL_MONITOR_EXTENSION,
+                ip.extension_manager.loaded,
+            )
+            self.assertIn("cellmonitor", ip.magics_manager.magics["line"])
+
+            client = mock.MagicMock()
+            bridge = _cell_monitoring.SessionCellMonitorBridge(client)
+            self.assertTrue(bridge.begin_operation("op-preloaded"))
+            self.assertEqual(poller_created, [client])
 
 
 if __name__ == "__main__":

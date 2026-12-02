@@ -56,11 +56,12 @@ without `-n auto` (~8 minutes total).
 ## Testing the Interactive Extras
 
 The dependencies of the interactive extras (`explore_dataframe`, `%dpip`,
-`%%sparksql`) live in the `interactive` extra
+`%%sparksql`, `%cellmonitor`) live in the `interactive` extra
 (`pip install '.[client,interactive]'`), and `requirements-dev.txt` already
 includes them along with `pyspark-client`. The tests in
-`tests/unit/test_init.py` assume `google-colabsqlviz`, `ipython`, `sqlparse`
-and `traitlets` are importable and will fail, not skip, if they are not.
+`tests/unit/test_init.py` assume `google-colabsqlviz`, `ipython`,
+`managed-spark-cell-monitoring`, `sqlparse` and `traitlets` are importable and
+will fail, not skip, if they are not.
 Missing dependencies are simulated within the tests themselves, by setting
 `sys.modules[name] = None`.
 

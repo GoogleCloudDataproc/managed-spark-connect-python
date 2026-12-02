@@ -125,6 +125,7 @@ setup(
             # managed_spark_magics; previously these only arrived transitively
             # via google-colabsqlviz.
             "ipython>=7.34.0",
+            "managed-spark-cell-monitoring[connect]>=1.1.0,<2.0",
             # Statement splitting and parameter detection in %%sparksql.
             "sqlparse>=0.5.0",
             "traitlets>=5.1",
