@@ -31,16 +31,22 @@ _ENV_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
 # Module that must be installed for explore_dataframe() to be injected.
 _COLABSQLVIZ_MODULE = "google.colabsqlviz"
 
-# (extension module, ((magic kind, magic name), ...)). Each extension is only
-# loaded if its module is installed.
+# (extension module, magic package prefix, ((magic kind, magic name), ...),
+# magics_only). Each extension is only loaded if its module is installed.
+# Pure-magic extensions can be skipped once all their magics already exist;
+# extensions that also attach shell hooks still need to load.
 _EXTRAS_EXTENSIONS = (
     (
         "google.cloud.managed_spark_magics",
+        "google.cloud.managed_spark_magics",
         (("line", "dpip"), ("line", "sparksql"), ("cell", "sparksql")),
+        True,
     ),
     (
         "managed_spark_cell_monitoring.spark_connect",
+        "managed_spark_cell_monitoring",
         (("line", "cellmonitor"),),
+        False,
     ),
 )
 
@@ -248,7 +254,11 @@ def _is_from_module(fn: Any, module: str) -> bool:
 
 
 def _is_extension_loaded(
-    ip: Any, ext_name: str, magics: Sequence[Tuple[str, str]]
+    ip: Any,
+    ext_name: str,
+    magics: Sequence[Tuple[str, str]],
+    *,
+    magics_only: bool = True,
 ) -> bool:
     mod = sys.modules.get(ext_name)
     if mod is not None and getattr(
@@ -261,8 +271,9 @@ def _is_extension_loaded(
     if isinstance(loaded, (set, dict, list, tuple)) and ext_name in loaded:
         return True
 
-    # Every magic it would add is already there, so it has nothing to offer.
-    return len(_present_magics(ip, magics)) == len(magics)
+    # A pure-magic extension has nothing left to offer once every magic it
+    # would add is already present; hook-attaching extensions still need to load.
+    return magics_only and len(_present_magics(ip, magics)) == len(magics)
 
 
 def _print_extras_loaded(loaded: List[str]) -> None:
@@ -351,10 +362,12 @@ def _load_extras_for_shell(ip: Any) -> None:
     # 2. Load magic extensions
     ext_mgr = getattr(ip, "extension_manager", None)
     if ext_mgr is not None and hasattr(ext_mgr, "load_extension"):
-        for ext_name, magics in _EXTRAS_EXTENSIONS:
+        for ext_name, _magic_pkg, magics, magics_only in _EXTRAS_EXTENSIONS:
             try:
                 if ext_name in state.loaded_extensions or (
-                    _is_extension_loaded(ip, ext_name, magics)
+                    _is_extension_loaded(
+                        ip, ext_name, magics, magics_only=magics_only
+                    )
                 ):
                     continue
                 if not _is_module_available(ext_name):
@@ -414,7 +427,7 @@ def _unload_extras_for_shell(ip: Any) -> None:
     ext_mgr = getattr(ip, "extension_manager", None)
     loaded = getattr(ext_mgr, "loaded", None)
 
-    for ext_name, magics in _EXTRAS_EXTENSIONS:
+    for ext_name, magic_pkg, magics, _magics_only in _EXTRAS_EXTENSIONS:
         if ext_name in state.loaded_extensions:
             added = state.added_magics.pop(ext_name, ())
             # Magics from this extension that were already present before we
@@ -438,7 +451,7 @@ def _unload_extras_for_shell(ip: Any) -> None:
                 for kind, name in added:
                     kind_dict = shell_magics.get(kind)
                     if isinstance(kind_dict, dict) and _is_from_module(
-                        kind_dict.get(name), ext_name
+                        kind_dict.get(name), magic_pkg
                     ):
                         del kind_dict[name]
                 if isinstance(loaded, set):

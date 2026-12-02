@@ -293,6 +293,20 @@ class TestDependencies(unittest.TestCase):
         self.assertTrue(callable(magics_ext.load_ipython_extension))
         self.assertTrue(callable(magics_ext.unload_ipython_extension))
 
+    def test_managed_spark_cell_monitoring_available(self):
+        import importlib.metadata
+        from packaging.version import Version
+        import managed_spark_cell_monitoring.spark_connect as cell_mon_ext
+
+        self.assertTrue(callable(cell_mon_ext.load_ipython_extension))
+        self.assertTrue(callable(cell_mon_ext.unload_ipython_extension))
+        self.assertTrue(callable(cell_mon_ext.create_session_poller))
+        version = Version(
+            importlib.metadata.version("managed-spark-cell-monitoring")
+        )
+        self.assertGreaterEqual(version, Version("1.1.0"))
+        self.assertLess(version, Version("2.0"))
+
     def test_pyink_requirement_matches_workflow(self):
         """requirements-dev.txt and pyink.yaml must pin the same pyink version."""
         import pathlib
@@ -837,7 +851,7 @@ _OUR_MAGICS = (("line", "dpip"), ("line", "sparksql"), ("cell", "sparksql"))
 
 
 def _pop_our_magics(ip):
-    for kind, name in _OUR_MAGICS:
+    for kind, name in (*_OUR_MAGICS, ("line", "cellmonitor")):
         ip.magics_manager.magics.get(kind, {}).pop(name, None)
 
 
@@ -848,6 +862,33 @@ class TestExtrasInteractiveShell(unittest.TestCase):
         for kind, name in _OUR_MAGICS:
             with self.subTest(kind=kind, name=name):
                 self.assertEqual(name in magics[kind], present)
+
+    def _reset_shell_extras(self):
+        self.ip.user_ns.pop("explore_dataframe", None)
+        if (
+            "managed_spark_cell_monitoring.spark_connect"
+            in self.ip.extension_manager.loaded
+        ):
+            self.ip.extension_manager.unload_extension(
+                "managed_spark_cell_monitoring.spark_connect"
+            )
+        _pop_our_magics(self.ip)
+        self.ip.extension_manager.loaded.discard(
+            "google.cloud.managed_spark_magics"
+        )
+        self.ip.extension_manager.loaded.discard(
+            "google.cloud.managed_spark_magics.sparksql"
+        )
+        self.ip.extension_manager.loaded.discard(
+            "managed_spark_cell_monitoring.spark_connect"
+        )
+        if "ManagedSparkConnect" in self.ip.config:
+            del self.ip.config["ManagedSparkConnect"]
+        self.ip.configurables[:] = [
+            c
+            for c in self.ip.configurables
+            if c.__class__.__name__ != "ManagedSparkConnect"
+        ]
 
     def setUp(self):
         import os
@@ -861,21 +902,7 @@ class TestExtrasInteractiveShell(unittest.TestCase):
         _ipython._SHELL_STATES.clear()
 
         self.ip = InteractiveShell.instance()
-        self.ip.user_ns.pop("explore_dataframe", None)
-        _pop_our_magics(self.ip)
-        self.ip.extension_manager.loaded.discard(
-            "google.cloud.managed_spark_magics"
-        )
-        self.ip.extension_manager.loaded.discard(
-            "google.cloud.managed_spark_magics.sparksql"
-        )
-        if "ManagedSparkConnect" in self.ip.config:
-            del self.ip.config["ManagedSparkConnect"]
-        self.ip.configurables[:] = [
-            c
-            for c in self.ip.configurables
-            if c.__class__.__name__ != "ManagedSparkConnect"
-        ]
+        self._reset_shell_extras()
 
         self._get_ipython_patcher = mock.patch(
             "IPython.get_ipython", return_value=self.ip
@@ -887,21 +914,7 @@ class TestExtrasInteractiveShell(unittest.TestCase):
         from google.cloud.managed_spark_connect import _ipython
 
         self._get_ipython_patcher.stop()
-        self.ip.user_ns.pop("explore_dataframe", None)
-        _pop_our_magics(self.ip)
-        self.ip.extension_manager.loaded.discard(
-            "google.cloud.managed_spark_magics"
-        )
-        self.ip.extension_manager.loaded.discard(
-            "google.cloud.managed_spark_magics.sparksql"
-        )
-        if "ManagedSparkConnect" in self.ip.config:
-            del self.ip.config["ManagedSparkConnect"]
-        self.ip.configurables[:] = [
-            c
-            for c in self.ip.configurables
-            if c.__class__.__name__ != "ManagedSparkConnect"
-        ]
+        self._reset_shell_extras()
         InteractiveShell.clear_instance()
         _ipython._SHELL_STATES.clear()
 
@@ -914,6 +927,11 @@ class TestExtrasInteractiveShell(unittest.TestCase):
 
         self.assertIn("explore_dataframe", self.ip.user_ns)
         self._assert_magics(present=True)
+        self.assertIn("cellmonitor", self.ip.magics_manager.magics["line"])
+        self.assertIn(
+            "managed_spark_cell_monitoring.spark_connect",
+            self.ip.extension_manager.loaded,
+        )
 
         self.ip.run_line_magic(
             "config", "ManagedSparkConnect.enable_extras = False"
@@ -921,6 +939,11 @@ class TestExtrasInteractiveShell(unittest.TestCase):
 
         self.assertNotIn("explore_dataframe", self.ip.user_ns)
         self._assert_magics(present=False)
+        self.assertNotIn("cellmonitor", self.ip.magics_manager.magics["line"])
+        self.assertNotIn(
+            "managed_spark_cell_monitoring.spark_connect",
+            self.ip.extension_manager.loaded,
+        )
 
         with mock.patch("sys.stdout", io.StringIO()):
             self.ip.run_line_magic(
@@ -929,6 +952,11 @@ class TestExtrasInteractiveShell(unittest.TestCase):
 
         self.assertIn("explore_dataframe", self.ip.user_ns)
         self._assert_magics(present=True)
+        self.assertIn("cellmonitor", self.ip.magics_manager.magics["line"])
+        self.assertIn(
+            "managed_spark_cell_monitoring.spark_connect",
+            self.ip.extension_manager.loaded,
+        )
 
     def test_real_shell_config_magic_pre_and_post_import(self):
         import io
@@ -1141,12 +1169,21 @@ with redirect_stdout(io.StringIO()):
         import google.cloud.managed_spark_magics
     elif sys.argv[1] == "load_ext_first":
         ip.run_line_magic("load_ext", "google.cloud.managed_spark_magics")
+    elif sys.argv[1] == "cellmonitor_load_ext_first":
+        ip.run_line_magic(
+            "load_ext", "managed_spark_cell_monitoring.spark_connect"
+        )
     import google.cloud.managed_spark_connect
 
 print("explore_dataframe" in ip.user_ns)
 print("dpip" in ip.magics_manager.magics["line"])
 print("sparksql" in ip.magics_manager.magics["line"])
 print("sparksql" in ip.magics_manager.magics["cell"])
+print("cellmonitor" in ip.magics_manager.magics["line"])
+print(
+    "managed_spark_cell_monitoring.spark_connect"
+    in ip.extension_manager.loaded
+)
 """
 
 
@@ -1167,15 +1204,20 @@ class TestExtrasImportOrder(unittest.TestCase):
         return result.stdout.split()
 
     def test_all_import_orders_load_all_extras(self):
-        for order in ("connect_first", "magics_first", "load_ext_first"):
+        for order in (
+            "connect_first",
+            "magics_first",
+            "load_ext_first",
+            "cellmonitor_load_ext_first",
+        ):
             with self.subTest(order=order):
                 # Importing managed_spark_magics first used to re-enter
                 # _init_extras() while that module was still initializing,
                 # which silently dropped %dpip.
                 self.assertEqual(
                     self._run(order),
-                    ["True", "True", "True", "True"],
-                    "expected explore_dataframe, %dpip and %%sparksql",
+                    ["True", "True", "True", "True", "True", "True"],
+                    "expected explore_dataframe, %dpip, %%sparksql, and %cellmonitor",
                 )
 
 
@@ -1187,6 +1229,9 @@ from unittest import mock
 # importlib.util.find_spec() and import treat the module as absent.
 for name in (
     "IPython",
+    "anywidget",
+    "ipykernel",
+    "managed_spark_cell_monitoring",
     "sqlparse",
     "traitlets",
     "google.colabsqlviz",

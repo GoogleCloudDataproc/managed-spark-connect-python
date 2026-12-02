@@ -9,7 +9,7 @@ requiring additional steps.
 
 For notebooks and interactive development, install with the `client` and
 `interactive` extras to get the lightweight `pyspark-client` package along with
-the interactive extras (`explore_dataframe()`, `%dpip`, `%%sparksql`, and `%cellmonitor` when `managed-spark-cell-monitoring` is installed):
+the interactive extras (`explore_dataframe()`, `%dpip`, `%%sparksql`, and `%cellmonitor`):
 
 ```sh
 pip install 'google-cloud-spark-connect[client,interactive]'
@@ -265,12 +265,11 @@ up a few interactive conveniences:
   [google-colabsqlviz](https://pypi.org/project/google-colabsqlviz/) is injected
   into your notebook globals.
 - The [`%dpip` and `%%sparksql`](#bundled-magics) magics are loaded.
-- When `managed-spark-cell-monitoring` is installed separately (it is not pulled
-  in by the `interactive` extra; install e.g. `pip install 'managed-spark-cell-monitoring[connect]'`
-  or use a runtime image that pre-installs it), `%cellmonitor` is loaded
-  automatically. On supported Spark Connect runtimes it renders an inline cell
-  monitoring widget and suppresses the legacy per-operation links and `tqdm`
-  progress bars, falling back automatically on unsupported runtimes.
+- `%cellmonitor` from
+  [managed-spark-cell-monitoring](https://pypi.org/project/managed-spark-cell-monitoring/)
+  is loaded automatically. On supported Spark Connect runtimes it renders an
+  inline cell monitoring widget and suppresses the legacy per-operation links
+  and `tqdm` progress bars, falling back automatically on unsupported runtimes.
 
 ```python
 import google.cloud.managed_spark_connect  # extras load here
