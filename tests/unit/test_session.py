@@ -2761,6 +2761,84 @@ class ManagedSparkConnectClientTest(unittest.TestCase):
             )
         )
 
+        def _make_sql_req(query: str) -> ExecutePlanRequest:
+            return ExecutePlanRequest(
+                session_id="mock-session_id-from-super",
+                client_type="mock-client_type-from-super",
+                plan=Plan(
+                    command=Command(
+                        sql_command=SqlCommand(
+                            input=Relation(sql=SQL(query=query))
+                        )
+                    )
+                ),
+                tags=["mock-tag-from-super"],
+                user_context=UserContext(user_id="mock-user-from-super"),
+                operation_id=test_uuid,
+            )
+
+        lazy_queries = [
+            "SELECT 1",
+            "-- lead comment\n/* block SELECT INSERT */\n  SELECT * FROM tbl",
+            "/* /* nested */ */ (SELECT * FROM tbl)",
+            "VALUES (1, 'a'), (2, 'b')",
+            "TABLE catalog.db.tbl",
+            "FROM tbl SELECT a, b",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "WITH RECURSIVE cte(n) AS (\n  SELECT 1 UNION ALL SELECT n + 1 FROM cte WHERE n < 5\n) SELECT * FROM cte",
+            "WITH cte1 AS (SELECT ') AS INSERT' AS s), cte2(x) AS (SELECT 1) (SELECT * FROM cte1)",
+            "WITH `select_cte` AS (SELECT 1) VALUES (1)",
+            'WITH "select_cte" AS (SELECT 1) VALUES (1)',
+            "WITH cte (SELECT 1) SELECT * FROM cte",
+            "WITH cte(a) (SELECT 1) SELECT * FROM cte",
+            r"WITH cte AS (SELECT r'C:\temp\' AS p) SELECT * FROM cte",
+            "WITH cte1 AS (SELECT 1) (WITH cte2 AS (SELECT 2) SELECT * FROM cte1, cte2)",
+        ]
+        for query in lazy_queries:
+            with self.subTest(lazy=query):
+                self.assertTrue(
+                    ManagedSparkSession._sql_lazy_transformation(
+                        _make_sql_req(query)
+                    )
+                )
+
+        eager_queries = [
+            "INSERT INTO dst SELECT * FROM src",
+            "INSERT OVERWRITE TABLE dst SELECT * FROM src",
+            "CREATE TABLE dst AS SELECT * FROM src",
+            "CREATE OR REPLACE TABLE dst USING DELTA AS SELECT * FROM src",
+            "REPLACE TABLE dst AS SELECT * FROM src",
+            "MERGE INTO tgt USING (SELECT * FROM src) s ON tgt.id = s.id WHEN MATCHED THEN DELETE",
+            "UPDATE tgt SET v = 1 WHERE id IN (SELECT id FROM src)",
+            "DELETE FROM tgt WHERE id IN (SELECT id FROM src)",
+            "CACHE TABLE cached AS SELECT * FROM src",
+            "COPY INTO dst FROM (SELECT * FROM src)",
+            "WITH cte AS (SELECT 1) INSERT INTO dst SELECT * FROM cte",
+            'WITH "my_cte" AS (SELECT 1) INSERT INTO dst SELECT * FROM "my_cte"',
+            "WITH cte AS (SELECT 1), cte2(a) AS (SELECT 2) MERGE INTO tgt USING cte2 ON tgt.a = cte2.a WHEN MATCHED THEN DELETE",
+            "WITH cte AS (SELECT 1) UPDATE tgt SET a = 1 WHERE EXISTS (SELECT 1 FROM cte)",
+            "WITH cte AS (SELECT 1) DELETE FROM tgt WHERE id IN (SELECT id FROM cte)",
+            "FROM src INSERT INTO dst SELECT *",
+            "FROM src INSERT OVERWRITE TABLE dst SELECT *",
+            "FROM src INSERT OVERWRITE DIRECTORY '/tmp/out' SELECT *",
+            "WITH cte AS (SELECT 1) FROM cte INSERT INTO dst SELECT *",
+            r"WITH cte AS (SELECT r'a\' AS p, 'b) SELECT 1' AS q) INSERT INTO dst SELECT * FROM cte",
+            "-- comment only\n/* also comment */",
+            "",
+        ]
+        for query in eager_queries:
+            with self.subTest(eager=query):
+                self.assertFalse(
+                    ManagedSparkSession._sql_lazy_transformation(
+                        _make_sql_req(query)
+                    )
+                )
+
+        self.assertFalse(
+            ManagedSparkSession._sql_lazy_transformation(mock.MagicMock())
+        )
+        self.assertFalse(ManagedSparkSession._sql_lazy_transformation(object()))
+
     @mock.patch("google.auth.default")
     @mock.patch("google.cloud.dataproc_v1.SessionControllerClient")
     @mock.patch("pyspark.sql.connect.client.SparkConnectClient.config")
