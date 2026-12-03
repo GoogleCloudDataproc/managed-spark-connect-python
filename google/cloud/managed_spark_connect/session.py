@@ -59,9 +59,11 @@ from google.api_core.exceptions import (
     MethodNotImplemented,
     NotFound,
     PermissionDenied,
+    ServiceUnavailable,
+    Unauthorized,
 )
 from google.api_core.future.polling import POLLING_PREDICATE
-from google.auth.exceptions import DefaultCredentialsError
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from google.cloud import dataproc_v1
 from google.cloud.managed_spark_connect.client import ManagedSparkChannelBuilder
 from google.cloud.managed_spark_connect.client.core import (
@@ -69,7 +71,9 @@ from google.cloud.managed_spark_connect.client.core import (
     _OutageLog,
 )
 from google.cloud.managed_spark_connect.client.proxy import (
+    adc_file_stamp,
     clear_credentials_cache,
+    file_stat_stamp,
     get_default_credentials,
 )
 from google.cloud.managed_spark_connect.client.reattach_patch import (
@@ -345,7 +349,7 @@ def _server_spark_version(
 
 
 _CLIENT_CACHE_LOCK = threading.RLock()
-_CLIENT_CACHE: Dict[Tuple[Any, ...], SessionControllerClient] = {}
+_CLIENT_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any]] = {}
 
 #: Set to a true value to run the execution progress handler outside a
 #: notebook / interactive shell. A test hook, deliberately undocumented.
@@ -418,32 +422,71 @@ def _get_client_option(client_options: Any, name: str) -> Any:
     return getattr(client_options, name, None)
 
 
-def clear_dataproc_caches() -> None:
+def _has_uncacheable_client_cert_options(
+    client_options: Optional[ClientOptions],
+) -> bool:
+    return (
+        _get_client_option(client_options, "client_cert_source") is not None
+        or _get_client_option(client_options, "client_encrypted_cert_source")
+        is not None
+    )
+
+
+def _clear_auth_and_client_caches() -> None:
     """Clear process-wide cached Application Default Credentials and Dataproc clients."""
     clear_credentials_cache()
     with _CLIENT_CACHE_LOCK:
         _CLIENT_CACHE.clear()
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` (or its cause chain) indicates an auth/credential failure."""
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        # Unauthenticated subclasses Unauthorized, so this covers both gRPC and REST 401.
+        if isinstance(cur, (GoogleAuthError, Unauthorized)):
+            return True
+        if isinstance(cur, ServiceUnavailable):
+            msg = str(cur).lower()
+            if (
+                "getting metadata from plugin failed" in msg
+                or "reauthentication is needed" in msg
+            ):
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _maybe_evict_auth_caches(exc: BaseException) -> None:
+    """Evict cached credentials and Dataproc clients after an auth failure."""
+    if _is_auth_error(exc):
+        _clear_auth_and_client_caches()
+
+
+def clear_dataproc_caches() -> None:
+    """Clear process-wide cached Application Default Credentials and Dataproc clients."""
+    _clear_auth_and_client_caches()
     invalidate_s8s_session_active()
 
 
-def _create_session_controller_client(
+def _create_dataproc_client(
+    client_cls: Any,
     client_options: Optional[ClientOptions] = None,
-) -> SessionControllerClient:
-    """Create or return a cached Dataproc SessionControllerClient instance."""
-    client_cls = dataproc_v1.SessionControllerClient
+) -> Any:
+    """Create or return a cached Dataproc control-plane client instance."""
     resolved_transport = _resolve_dataproc_transport()
     transport_kwargs: Dict[str, Any] = (
         {"transport": resolved_transport}
         if resolved_transport != "grpc"
         else {}
     )
-    if (
-        _get_client_option(client_options, "client_cert_source") is not None
-        or _get_client_option(client_options, "client_encrypted_cert_source")
-        is not None
-    ):
+    if _has_uncacheable_client_cert_options(client_options):
         return client_cls(client_options=client_options, **transport_kwargs)
     scopes = _get_client_option(client_options, "scopes")
+    credentials_file = _get_client_option(client_options, "credentials_file")
+    api_key = _get_client_option(client_options, "api_key")
     cache_key = (
         client_cls,
         resolved_transport,
@@ -451,13 +494,14 @@ def _create_session_controller_client(
         _get_client_option(client_options, "quota_project_id"),
         _get_client_option(client_options, "universe_domain"),
         _get_client_option(client_options, "api_audience"),
-        _get_client_option(client_options, "credentials_file"),
-        _get_client_option(client_options, "api_key"),
+        credentials_file,
+        api_key,
         tuple(scopes) if scopes is not None else None,
         os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
         os.environ.get("CLOUDSDK_CONFIG"),
         os.environ.get("APPDATA"),
         os.environ.get("GOOGLE_CLOUD_PROJECT"),
+        os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT"),
         os.environ.get("GCLOUD_PROJECT"),
         os.environ.get("DEVSHELL_PROJECT_ID"),
         os.environ.get("HOME"),
@@ -467,21 +511,45 @@ def _create_session_controller_client(
         for k in ("credentials_file", "api_key", "scopes", "quota_project_id")
     )
     with _CLIENT_CACHE_LOCK:
-        client = _CLIENT_CACHE.get(cache_key)
-        if client is None:
-            if has_custom_creds:
-                client = client_cls(
-                    client_options=client_options, **transport_kwargs
+        entry = _CLIENT_CACHE.get(cache_key)
+        if has_custom_creds:
+            if credentials_file:
+                stamp = (
+                    os.path.abspath(credentials_file),
+                    file_stat_stamp(credentials_file),
                 )
+            elif api_key:
+                stamp = None
             else:
-                creds, _ = get_default_credentials()
-                client = client_cls(
-                    client_options=client_options,
-                    credentials=creds,
-                    **transport_kwargs,
-                )
-            _CLIENT_CACHE[cache_key] = client
+                # Options like quota_project_id or scopes still load ADC from disk.
+                stamp = adc_file_stamp()
+            if entry is not None and entry[0] == stamp:
+                return entry[1]
+            client = client_cls(
+                client_options=client_options, **transport_kwargs
+            )
+            _CLIENT_CACHE[cache_key] = (stamp, client)
+            return client
+        creds, _ = get_default_credentials()
+        if entry is not None and entry[0] is creds:
+            return entry[1]
+        client = client_cls(
+            client_options=client_options,
+            credentials=creds,
+            **transport_kwargs,
+        )
+        _CLIENT_CACHE[cache_key] = (creds, client)
         return client
+
+
+def _create_session_controller_client(
+    client_options: Optional[ClientOptions] = None,
+) -> SessionControllerClient:
+    """Create or return a cached Dataproc SessionControllerClient instance."""
+    return _create_dataproc_client(
+        dataproc_v1.SessionControllerClient,
+        client_options=client_options,
+    )
 
 
 def _is_valid_label_value(value: str) -> bool:
@@ -1063,32 +1131,27 @@ class ManagedSparkSession(SparkSession):
         @property
         def session_controller_client(self) -> SessionControllerClient:
             """Get or create a SessionControllerClient instance."""
-            if self._session_controller_client is None:
-                self._session_controller_client = (
-                    _create_session_controller_client(
-                        client_options=self._client_options
-                    )
-                )
-            return self._session_controller_client
+            if self._session_controller_client is not None:
+                return self._session_controller_client
+            client = _create_session_controller_client(
+                client_options=self._client_options
+            )
+            if _has_uncacheable_client_cert_options(self._client_options):
+                self._session_controller_client = client
+            return client
 
         @property
         def session_template_controller_client(self):
             """Get or create a SessionTemplateControllerClient instance."""
-            from google.cloud.dataproc_v1 import (
-                SessionTemplateControllerClient,
+            if self._session_template_controller_client is not None:
+                return self._session_template_controller_client
+            client = _create_dataproc_client(
+                dataproc_v1.SessionTemplateControllerClient,
+                client_options=self._client_options,
             )
-
-            if self._session_template_controller_client is None:
-                resolved_transport = _resolve_dataproc_transport()
-                kwargs: Dict[str, Any] = {
-                    "client_options": self._client_options
-                }
-                if resolved_transport != "grpc":
-                    kwargs["transport"] = resolved_transport
-                self._session_template_controller_client = (
-                    SessionTemplateControllerClient(**kwargs)
-                )
-            return self._session_template_controller_client
+            if _has_uncacheable_client_cert_options(self._client_options):
+                self._session_template_controller_client = client
+            return client
 
         def projectId(self, project_id):
             self._project_id = project_id
@@ -1484,6 +1547,7 @@ class ManagedSparkSession(SparkSession):
                         "Error while creating Managed Spark Session"
                     ) from e
                 except DefaultCredentialsError as e:
+                    _maybe_evict_auth_caches(e)
                     ManagedSparkSession._active_s8s_session_id = None
                     ManagedSparkSession._active_session_uses_custom_id = False
                     raise ManagedSparkConnectException(
@@ -1494,6 +1558,7 @@ class ManagedSparkSession(SparkSession):
                     ManagedSparkSession._active_session_uses_custom_id = False
                     raise
                 except Exception as e:
+                    _maybe_evict_auth_caches(e)
                     ManagedSparkSession._active_s8s_session_id = None
                     ManagedSparkSession._active_session_uses_custom_id = False
                     raise RuntimeError(
@@ -1678,6 +1743,7 @@ class ManagedSparkSession(SparkSession):
                 except ManagedSparkConnectException:
                     raise
                 except Exception as e:
+                    _maybe_evict_auth_caches(e)
                     logger.warning(
                         f"Error while polling for Spark Connect endpoint: {e}"
                     )
@@ -2079,6 +2145,7 @@ class ManagedSparkSession(SparkSession):
                 template_name,
                 project_id=self._project_id,
                 region=self._region,
+                on_error=_maybe_evict_auth_caches,
             )
 
         def _check_python_version_compatibility(self, runtime_version):
@@ -2153,6 +2220,7 @@ class ManagedSparkSession(SparkSession):
                     GetSessionRequest(name=session_name)
                 )
             except Exception as e:
+                _maybe_evict_auth_caches(e)
                 logger.debug(
                     f"Could not inspect created session {session_name}: {e}"
                 )
@@ -2311,6 +2379,7 @@ class ManagedSparkSession(SparkSession):
                 )
                 return None
             except Exception as e:
+                _maybe_evict_auth_caches(e)
                 logger.error(f"Error checking session {session_id}: {e}")
                 return None
 
@@ -2325,6 +2394,9 @@ class ManagedSparkSession(SparkSession):
                 logger.debug(f"Deleted session: {session_name}")
             except NotFound:
                 logger.debug(f"Session already deleted: {session_name}")
+            except Exception as e:
+                _maybe_evict_auth_caches(e)
+                raise
 
         def _wait_for_termination(self, session_name: str, timeout: int = 180):
             """Wait for a session to finish terminating."""
@@ -2356,6 +2428,9 @@ class ManagedSparkSession(SparkSession):
                 except NotFound:
                     # Session was deleted
                     return
+                except Exception as e:
+                    _maybe_evict_auth_caches(e)
+                    raise
 
             logger.warning(
                 f"Timeout waiting for session {session_name} to terminate"
@@ -3201,6 +3276,9 @@ def terminate_s8s_session(
         logger.debug(
             f"{active_s8s_session_id} Managed Spark Session already terminated manually or automatically due to TTL"
         )
+    except Exception as e:
+        _maybe_evict_auth_caches(e)
+        raise
     if state is not None and state == Session.State.FAILED:
         raise RuntimeError("Managed Spark Session termination failed")
 
@@ -3354,6 +3432,9 @@ def get_active_s8s_session_response(
         _record_liveness(key, False, _describe_inactive_session(session_name))
         logger.debug("%s Managed Spark Session deleted: %s", session_name, e)
         return None
+    except Exception as e:
+        _maybe_evict_auth_caches(e)
+        raise
     state = get_session_response.state
     if state == Session.State.ACTIVE:
         _record_liveness(key, True)
@@ -3393,7 +3474,8 @@ def _dead_session_detail(
         detail = _describe_inactive_session(session_name)
         _record_liveness(key, False, detail)
         return detail
-    except Exception:
+    except Exception as e:
+        _maybe_evict_auth_caches(e)
         logger.debug(
             "Could not check Managed Spark Session %s",
             session_name,
