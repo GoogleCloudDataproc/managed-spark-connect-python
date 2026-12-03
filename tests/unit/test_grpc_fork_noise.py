@@ -18,6 +18,7 @@ import datetime
 import gc
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -197,6 +198,527 @@ def test_import_respects_user_provided_grpc_verbosity():
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     assert data["verbosity"] == "DEBUG"
     assert data["fork_support"] == "1"
+
+
+def _clean_loopback_env(extra=None):
+    """Subprocess env without proxy vars or GRPC_VERBOSITY."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower()
+        not in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "grpc_verbosity",
+            "grpc_enable_fork_support",
+        )
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_import_after_dataproc_sets_grpc_verbosity_and_resets_config_vars():
+    """Importing dataproc_v1 first still lets managed_spark_connect default GRPC_VERBOSITY."""
+    code = textwrap.dedent("""
+        import json
+        import os
+        import sys
+        from google.cloud.dataproc_v1 import Session  # noqa: F401
+
+        assert "grpc" in sys.modules
+        cygrpc = sys.modules["grpc._cython.cygrpc"]
+        real_reset = cygrpc.reset_grpc_config_vars
+        reset_calls = []
+
+        def tracked_reset():
+            reset_calls.append(os.environ.get("GRPC_VERBOSITY"))
+            return real_reset()
+
+        cygrpc.reset_grpc_config_vars = tracked_reset
+        import google.cloud.managed_spark_connect  # noqa: F401
+
+        print(json.dumps({
+            "verbosity": os.environ.get("GRPC_VERBOSITY"),
+            "reset_calls": reset_calls,
+        }))
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-"],
+        input=code,
+        env=_clean_loopback_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["verbosity"] == "ERROR"
+    assert data["reset_calls"] == ["ERROR"]
+
+
+def test_import_after_dataproc_respects_user_provided_grpc_verbosity():
+    """Explicit GRPC_VERBOSITY still wins when dataproc_v1 was imported first."""
+    code = textwrap.dedent("""
+        import json
+        import os
+        import sys
+        from google.cloud.dataproc_v1 import Session  # noqa: F401
+
+        cygrpc = sys.modules["grpc._cython.cygrpc"]
+        reset_calls = []
+        orig_reset = cygrpc.reset_grpc_config_vars
+
+        def tracked_reset():
+            reset_calls.append(True)
+            return orig_reset()
+
+        cygrpc.reset_grpc_config_vars = tracked_reset
+        import google.cloud.managed_spark_connect  # noqa: F401
+
+        print(json.dumps({
+            "verbosity": os.environ.get("GRPC_VERBOSITY"),
+            "reset_calls": reset_calls,
+        }))
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-"],
+        input=code,
+        env=_clean_loopback_env({"GRPC_VERBOSITY": "DEBUG"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["verbosity"] == "DEBUG"
+    assert data["reset_calls"] == []
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sync_channel",
+        "aio_channel",
+        "call_credentials",
+        pytest.param(
+            "ssl_server_credentials",
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux"),
+                reason="Linux /proc thread detection only",
+            ),
+        ),
+        pytest.param(
+            "local_server_credentials",
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux"),
+                reason="Linux /proc thread detection only",
+            ),
+        ),
+    ],
+)
+def test_import_after_grpc_runtime_started_does_not_reset_config_vars(mode):
+    """Once gRPC channels/creds/threads exist, import must not reset ConfigVars."""
+    if mode == "sync_channel":
+        setup = textwrap.dedent("""
+            import grpc
+            ch = grpc.insecure_channel("127.0.0.1:1")
+            def run_import():
+                import google.cloud.managed_spark_connect  # noqa: F401
+            try:
+                run_import()
+            finally:
+                ch.close()
+        """)
+    elif mode == "aio_channel":
+        setup = textwrap.dedent("""
+            import asyncio
+            import grpc.aio
+            async def run_import():
+                ch = grpc.aio.insecure_channel("127.0.0.1:1")
+                try:
+                    import google.cloud.managed_spark_connect  # noqa: F401
+                finally:
+                    await ch.close()
+            asyncio.run(run_import())
+        """)
+    elif mode == "call_credentials":
+        setup = textwrap.dedent("""
+            import grpc
+            _creds = grpc.access_token_call_credentials("tok")
+            import google.cloud.managed_spark_connect  # noqa: F401
+        """)
+    elif mode == "ssl_server_credentials":
+        setup = textwrap.dedent("""
+            import grpc
+            _creds = grpc.ssl_server_credentials([(b"k", b"c")])
+            import google.cloud.managed_spark_connect  # noqa: F401
+        """)
+    else:
+        setup = textwrap.dedent("""
+            import grpc
+            _creds = grpc.local_server_credentials()
+            import google.cloud.managed_spark_connect  # noqa: F401
+        """)
+
+    code = textwrap.dedent(f"""
+        import json
+        import os
+        import sys
+        import grpc  # noqa: F401
+
+        cygrpc = sys.modules["grpc._cython.cygrpc"]
+        reset_calls = []
+        orig_reset = cygrpc.reset_grpc_config_vars
+
+        def tracked_reset():
+            reset_calls.append(True)
+            return orig_reset()
+
+        cygrpc.reset_grpc_config_vars = tracked_reset
+        {textwrap.indent(setup, "        ").lstrip()}
+
+        print(json.dumps({{
+            "verbosity": os.environ.get("GRPC_VERBOSITY"),
+            "reset_calls": reset_calls,
+        }}))
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-"],
+        input=code,
+        env=_clean_loopback_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["verbosity"] is None
+    assert data["reset_calls"] == []
+
+
+@pytest.mark.parametrize(
+    ("comm", "expected"),
+    [
+        ("python", False),
+        ("grpc_global_tim", True),
+        ("event_engine", True),
+        ("lifeguard", True),
+    ],
+)
+def test_has_grpc_core_threads_parses_proc_comm(monkeypatch, comm, expected):
+    """Linux /proc thread check recognizes gRPC C-core background thread names."""
+    import io
+    import google.cloud.managed_spark_connect as pkg
+
+    monkeypatch.setattr(pkg.sys, "platform", "linux")
+    monkeypatch.setattr(pkg.os, "listdir", lambda _path: ["100", "101"])
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/self/task/100/comm":
+            return io.StringIO("python\n")
+        if path == "/proc/self/task/101/comm":
+            return io.StringIO(f"{comm}\n")
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert pkg._has_grpc_core_threads() is expected
+
+
+def _start_slow_grpc_server_subprocess(env):
+    """Start a separate-process gRPC server with a slow unary RPC."""
+    server_code = textwrap.dedent("""
+        import sys
+        import time
+        from concurrent import futures
+        import grpc
+
+        class Handler(grpc.GenericRpcHandler):
+            def service(self, _details):
+                return grpc.unary_unary_rpc_method_handler(
+                    lambda _req, _ctx: (time.sleep(0.4) or b"ok")
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        server.add_generic_rpc_handlers((Handler(),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        print(port, flush=True)
+        sys.stdin.read()
+        server.stop(0)
+    """)
+    srv = subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    port_line = srv.stdout.readline().strip()
+    assert port_line.isdigit(), f"Server failed to start: {srv.stderr.read()}"
+    return srv, int(port_line)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fork() handlers only")
+def test_import_after_dataproc_silences_grpc_fork_info_logs():
+    """Importing dataproc_v1 then managed_spark_connect suppresses gRPC INFO fork logs."""
+    env = _clean_loopback_env(
+        {
+            "GRPC_ENABLE_FORK_SUPPORT": "1",
+            "GRPC_POLL_STRATEGY": "poll",
+        }
+    )
+    srv, port = _start_slow_grpc_server_subprocess(env)
+    try:
+        code = textwrap.dedent(f"""
+            import os
+            import subprocess
+            import sys
+            import threading
+            import time
+
+            from google.cloud.dataproc_v1 import Session  # noqa: F401
+            import google.cloud.managed_spark_connect  # noqa: F401
+            import grpc
+
+            assert os.environ.get("GRPC_VERBOSITY") == "ERROR"
+            if hasattr(subprocess, "_USE_VFORK"):
+                subprocess._USE_VFORK = False
+
+            ch = grpc.insecure_channel("127.0.0.1:{port}")
+            t = threading.Thread(
+                target=lambda: ch.unary_unary("/x/y")(b"", timeout=5)
+            )
+            t.start()
+            time.sleep(0.1)
+            subprocess.run([sys.executable, "-c", "pass"], close_fds=True, check=True)
+            t.join()
+            ch.close()
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-"],
+            input=code,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "fork_posix.cc" not in proc.stderr
+        assert "FD from fork parent still in poll list" not in proc.stderr
+    finally:
+        srv.stdin.close()
+        srv.wait(timeout=10)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not shutil.which("ps"),
+    reason="POSIX ps only",
+)
+def test_ps_proc_lookup_avoids_grpc_fork_noise_during_active_rpc():
+    """ide._ps_proc_lookup uses posix_spawn so it avoids gRPC fork() handlers."""
+    env = _clean_loopback_env(
+        {
+            "GRPC_ENABLE_FORK_SUPPORT": "1",
+            "GRPC_POLL_STRATEGY": "poll",
+        }
+    )
+    srv, port = _start_slow_grpc_server_subprocess(env)
+    try:
+        code = textwrap.dedent(f"""
+            import os
+            import subprocess
+            import threading
+            import time
+            import grpc
+
+            # Start gRPC before importing managed_spark_connect so GRPC_VERBOSITY
+            # remains unset and any fork() during an RPC would log at INFO.
+            ch = grpc.insecure_channel("127.0.0.1:{port}")
+            from google.cloud.managed_spark_connect import ide
+
+            assert "GRPC_VERBOSITY" not in os.environ
+            if hasattr(subprocess, "_USE_VFORK"):
+                subprocess._USE_VFORK = False
+
+            t = threading.Thread(
+                target=lambda: ch.unary_unary("/x/y")(b"", timeout=5)
+            )
+            t.start()
+            time.sleep(0.1)
+            info = ide._ps_proc_lookup()(os.getpid())
+            assert info is not None and info.pid == os.getpid()
+            t.join()
+            ch.close()
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-"],
+            input=code,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "fork_posix.cc" not in proc.stderr
+        assert "FD from fork parent still in poll list" not in proc.stderr
+    finally:
+        srv.stdin.close()
+        srv.wait(timeout=10)
+
+
+def test_dataproc_clients_prewarm_and_share_credentials(monkeypatch):
+    """SessionControllerClient and SessionTemplateControllerClient pre-warm and reuse ADC."""
+    from google.api_core.client_options import ClientOptions
+    from google.auth.exceptions import DefaultCredentialsError
+
+    from google.cloud.managed_spark_connect import session as session_mod
+    from google.cloud.managed_spark_connect.instrumentation import (
+        InMemorySink,
+        Instrumentation,
+    )
+
+    session_mod.clear_dataproc_caches()
+    creds = _PrewarmTrackingCredentials()
+    default_calls = []
+
+    def fake_default(scopes=None):
+        default_calls.append(threading.current_thread().name)
+        return creds, "test-project"
+
+    seen_session_creds = []
+    seen_template_creds = []
+
+    class FakeSessionClient:
+
+        def __init__(self, client_options=None, credentials=None, **kwargs):
+            # Credentials must already be refreshed before the client opens a channel.
+            assert credentials is creds
+            assert credentials.valid is True
+            assert credentials.token == "prewarmed-token"
+            seen_session_creds.append(credentials)
+
+    class FakeTemplateClient:
+
+        def __init__(self, client_options=None, credentials=None, **kwargs):
+            seen_template_creds.append(credentials)
+
+    monkeypatch.setattr(proxy.googleauth, "default", fake_default)
+    monkeypatch.setattr(
+        session_mod.dataproc_v1, "SessionControllerClient", FakeSessionClient
+    )
+    monkeypatch.setattr(
+        session_mod.dataproc_v1,
+        "SessionTemplateControllerClient",
+        FakeTemplateClient,
+    )
+    try:
+        inst = Instrumentation([InMemorySink()])
+        builder = (
+            session_mod.ManagedSparkSession.builder.projectId("test-project")
+            .location("us-central1")
+            .instrumentation(inst)
+        )
+        session_client = builder.session_controller_client
+        template_client = builder.session_template_controller_client
+        assert builder.session_controller_client is session_client
+        assert builder.session_template_controller_client is template_client
+
+        assert len(default_calls) == 1
+        assert creds.refresh_threads == [threading.current_thread().name]
+        assert seen_session_creds == [creds]
+        assert seen_template_creds == [creds]
+        assert [
+            r["attrs"]["had_token"]
+            for r in inst.records
+            if r.get("name") == "auth.token_refreshed"
+        ] == [False]
+
+        # When a cached client's credentials later expire, the next cache hit
+        # refreshes them synchronously on the calling thread while keeping the
+        # cached client instance.
+        creds.valid = False
+        assert builder.session_controller_client is session_client
+        assert creds.valid is True
+        assert creds.refresh_threads == [
+            threading.current_thread().name,
+            threading.current_thread().name,
+        ]
+
+        # Clearing caches replaces both clients even on the same Builder.
+        session_mod.clear_dataproc_caches()
+        assert builder.session_template_controller_client is not template_client
+        assert seen_template_creds == [creds, creds]
+
+        # Custom credentials/certs on client_options omit shared ADC credentials.
+        for custom_opts in (
+            ClientOptions(
+                api_endpoint="us-central1-dataproc.googleapis.com",
+                api_key="test-api-key",
+            ),
+            ClientOptions(
+                api_endpoint="us-central1-dataproc.googleapis.com",
+                client_cert_source=lambda: (b"cert", b"key"),
+            ),
+        ):
+            custom_builder = session_mod.ManagedSparkSession.builder.location(
+                "us-central1"
+            )
+            custom_builder._client_options = custom_opts
+            _ = custom_builder.session_template_controller_client
+            assert seen_template_creds[-1] is None
+
+        # Pre-warm refresh failure still passes creds to the client, and clears
+        # the credentials cache so the next lookup recovers cleanly.
+        session_mod.clear_dataproc_caches()
+        broken_creds = mock.Mock(valid=False, token=None)
+        broken_creds.refresh.side_effect = RuntimeError(
+            "transient refresh boom"
+        )
+        recovered_creds = _PrewarmTrackingCredentials()
+        default_seq = iter(
+            [
+                (broken_creds, "test-project"),
+                (recovered_creds, "test-project"),
+            ]
+        )
+        monkeypatch.setattr(
+            proxy.googleauth,
+            "default",
+            lambda scopes=None: next(default_seq),
+        )
+        fallback_creds = []
+
+        class RecordingSessionClient:
+
+            def __init__(self, client_options=None, credentials=None, **kwargs):
+                fallback_creds.append(credentials)
+
+        monkeypatch.setattr(
+            session_mod.dataproc_v1,
+            "SessionControllerClient",
+            RecordingSessionClient,
+        )
+        opts = ClientOptions(api_endpoint="us-central1-dataproc.googleapis.com")
+        broken_client = session_mod._create_session_controller_client(opts)
+        assert fallback_creds == [broken_creds]
+
+        recovered_client = session_mod._create_session_controller_client(opts)
+        assert recovered_client is not broken_client
+        assert fallback_creds == [broken_creds, recovered_creds]
+        assert recovered_creds.valid is True
+
+        session_mod.clear_dataproc_caches()
+        monkeypatch.setattr(
+            proxy.googleauth,
+            "default",
+            mock.Mock(side_effect=DefaultCredentialsError("no adc")),
+        )
+        with pytest.raises(DefaultCredentialsError):
+            session_mod._create_session_controller_client(
+                ClientOptions(
+                    api_endpoint="us-central1-dataproc.googleapis.com"
+                )
+            )
+    finally:
+        session_mod.clear_dataproc_caches()
 
 
 def test_proxied_channel_prewarms_credentials_on_init(monkeypatch):

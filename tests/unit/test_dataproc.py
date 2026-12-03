@@ -643,7 +643,7 @@ def test_client_cache_rebuilds_when_credentials_cache_cleared_or_refresh_fails(
     monkeypatch,
 ):
     creds_list = [
-        _FakeRealCredentials(valid=False, token=None),
+        _FakeRealCredentials(valid=True, token="tok-1"),
         _FakeRealCredentials(valid=True, token="tok-2"),
         _FakeRealCredentials(valid=True, token="tok-3"),
     ]
@@ -672,8 +672,9 @@ def test_client_cache_rebuilds_when_credentials_cache_cleared_or_refresh_fails(
     c1 = session_mod._create_session_controller_client(client_options=opts)
     assert c1.credentials is creds_list[0]
 
-    # A refresh failure in proxy.get_refreshed_credentials() clears
-    # _CREDENTIALS_CACHE, which must also force _CLIENT_CACHE to rebuild.
+    # Token later expires; a refresh failure in proxy.get_refreshed_credentials()
+    # clears _CREDENTIALS_CACHE, which must also force _CLIENT_CACHE to rebuild.
+    creds_list[0].valid = False
     with pytest.raises(RefreshError):
         proxy_mod.get_refreshed_credentials()
 
