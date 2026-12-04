@@ -11,18 +11,25 @@ from unittest import mock
 
 from packaging.requirements import InvalidRequirement
 import pyarrow as pa
+from pyspark.errors.exceptions.connect import (
+    IllegalArgumentException,
+    SparkConnectGrpcException,
+    UnknownException,
+)
 import pyspark.sql.connect.proto as pb2
 import pytest
 
 from google.cloud.managed_spark_connect.pypi_artifacts import (
     DATAPROC_COMMAND_RUNNER,
+    INSTALL_PACKAGES_COMMAND,
     PIP_INSTALL_COMMAND,
     install_pypi_packages,
+    pypi_install_command,
     validate_pypi_requirements,
 )
 
 
-def _arrow_lines(lines: list[str]) -> bytes:
+def _arrow_lines(lines: list[str | None]) -> bytes:
     schema = pa.schema([pa.field("output", pa.string())])
     table = pa.Table.from_arrays([lines], schema=schema)
     sink = pa.BufferOutputStream()
@@ -31,7 +38,38 @@ def _arrow_lines(lines: list[str]) -> bytes:
     return sink.getvalue()
 
 
+def _arrow_response(lines: list[str | None]):
+    props = mock.Mock()
+    props.sql_command_result.local_relation.data = _arrow_lines(lines)
+    return (None, {"sql_command_result": props.sql_command_result}, None)
+
+
 class PyPiArtifactsTest(unittest.TestCase):
+
+    def test_pypi_install_command_selection(self):
+        cases = (
+            ("3.0", None, PIP_INSTALL_COMMAND),
+            ("3.0.12", None, PIP_INSTALL_COMMAND),
+            ("4.0", None, INSTALL_PACKAGES_COMMAND),
+            ("4.0.1", None, INSTALL_PACKAGES_COMMAND),
+            ("4.1", None, INSTALL_PACKAGES_COMMAND),
+            ("5.0", None, INSTALL_PACKAGES_COMMAND),
+            (None, "4.0.2", PIP_INSTALL_COMMAND),
+            ("", "4.2.0", INSTALL_PACKAGES_COMMAND),
+            ("not-a-version", "4.2.0", INSTALL_PACKAGES_COMMAND),
+            ("3.0", "4.2.0", PIP_INSTALL_COMMAND),
+            ("4.0", "4.0.2", INSTALL_PACKAGES_COMMAND),
+            (None, None, PIP_INSTALL_COMMAND),
+            ("", "", PIP_INSTALL_COMMAND),
+        )
+        for runtime_ver, spark_ver, expected in cases:
+            with self.subTest(
+                runtime_version=runtime_ver, spark_version=spark_ver
+            ):
+                self.assertEqual(
+                    pypi_install_command(runtime_ver, spark_version=spark_ver),
+                    expected,
+                )
 
     def test_valid_inputs(self):
         packages = [
@@ -52,48 +90,52 @@ class PyPiArtifactsTest(unittest.TestCase):
         ):
             validate_pypi_requirements(["pypi://spacy:23"])
 
-    def test_install_pypi_packages_executes_command_runner(self):
+    def test_install_pypi_packages_empty_list_is_noop(self):
         client = mock.Mock()
-        props = mock.Mock()
-        props.sql_command_result.local_relation.data = _arrow_lines(
-            ["Successfully installed spacy-1.2.3 roman-4.0"]
-        )
-        client.execute_command.return_value = (
-            None,
-            {"sql_command_result": props.sql_command_result},
-            None,
-        )
+        self.assertEqual(install_pypi_packages(client, []), "")
+        client.execute_command.assert_not_called()
 
-        output = install_pypi_packages(
-            client, ["spacy==1.2.3", "roman", "spacy==1.2.3"]
-        )
-        self.assertEqual(output, "Successfully installed spacy-1.2.3 roman-4.0")
-        client.execute_command.assert_called_once()
-        cmd = client.execute_command.call_args[0][0]
-        self.assertIsInstance(cmd, pb2.Command)
-        self.assertEqual(
-            cmd.execute_external_command.runner, DATAPROC_COMMAND_RUNNER
-        )
-        self.assertEqual(
-            cmd.execute_external_command.command, PIP_INSTALL_COMMAND
-        )
-        self.assertEqual(
-            dict(cmd.execute_external_command.options),
-            {"0": "spacy==1.2.3", "1": "roman"},
-        )
+    def test_install_pypi_packages_executes_command_runner(self):
+        for kwargs, expected_command, lines in (
+            (
+                {},
+                PIP_INSTALL_COMMAND,
+                ["Successfully installed spacy-1.2.3 roman-4.0"],
+            ),
+            (
+                {"command": INSTALL_PACKAGES_COMMAND},
+                INSTALL_PACKAGES_COMMAND,
+                ["✔ Added spacy >=1.2.3", "✔ Added roman >=4.0"],
+            ),
+        ):
+            with self.subTest(expected_command=expected_command):
+                client = mock.Mock()
+                client.execute_command.return_value = _arrow_response(lines)
+
+                output = install_pypi_packages(
+                    client, ["spacy==1.2.3", "roman", "spacy==1.2.3"], **kwargs
+                )
+                self.assertEqual(output, "\n".join(lines))
+                client.execute_command.assert_called_once()
+                cmd = client.execute_command.call_args[0][0]
+                self.assertIsInstance(cmd, pb2.Command)
+                self.assertEqual(
+                    cmd.execute_external_command.runner, DATAPROC_COMMAND_RUNNER
+                )
+                self.assertEqual(
+                    cmd.execute_external_command.command, expected_command
+                )
+                self.assertEqual(
+                    dict(cmd.execute_external_command.options),
+                    {"0": "spacy==1.2.3", "1": "roman"},
+                )
 
     def test_install_pypi_packages_preserves_duplicates_without_validation(
         self,
     ):
         client = mock.Mock()
-        props = mock.Mock()
-        props.sql_command_result.local_relation.data = _arrow_lines(
+        client.execute_command.return_value = _arrow_response(
             ["Successfully installed roman-4.0"]
-        )
-        client.execute_command.return_value = (
-            None,
-            {"sql_command_result": props.sql_command_result},
-            None,
         )
 
         tokens = [
@@ -109,6 +151,83 @@ class PyPiArtifactsTest(unittest.TestCase):
             dict(cmd.execute_external_command.options),
             {str(i): tok for i, tok in enumerate(tokens)},
         )
+
+    def test_install_pypi_packages_wraps_runtime_4_unknown_exceptions(self):
+        cases = (
+            (
+                "exit_code_with_stacktrace",
+                UnknownException(
+                    "Package installation failed with exit code 1:\n"
+                    "Error: Because dp-non-existent-package was not found in "
+                    "the package registry",
+                    reason="java.lang.RuntimeException",
+                    errorClass="",
+                    server_stacktrace=(
+                        "java.lang.RuntimeException\n"
+                        "\tat org.apache.spark.sql.artifact."
+                        "DataprocCommandRunner.installPackages("
+                        "DataprocCommandRunner.java:88)"
+                    ),
+                    display_server_stacktrace=True,
+                ),
+                "(java.lang.RuntimeException) Package installation failed with "
+                "exit code 1:\n"
+                "Error: Because dp-non-existent-package was not found in "
+                "the package registry",
+            ),
+            (
+                "unchecked_io",
+                UnknownException(
+                    "Package installation failed",
+                    reason="java.io.UncheckedIOException",
+                ),
+                "(java.io.UncheckedIOException) Package installation failed",
+            ),
+            (
+                "interrupted",
+                UnknownException(
+                    "Package installation interrupted",
+                    reason="java.lang.RuntimeException",
+                ),
+                "(java.lang.RuntimeException) Package installation interrupted",
+            ),
+        )
+        for label, exc, expected_message in cases:
+            with self.subTest(case=label):
+                client = mock.Mock()
+                client.execute_command.side_effect = exc
+                with self.assertRaises(RuntimeError) as ctx:
+                    install_pypi_packages(
+                        client,
+                        ["dp-non-existent-package"],
+                        command=INSTALL_PACKAGES_COMMAND,
+                    )
+                self.assertEqual(str(ctx.exception), expected_message)
+                self.assertNotIn("JVM stacktrace:", str(ctx.exception))
+                self.assertIs(ctx.exception.__cause__, exc)
+                client.execute_command.assert_called_once()
+
+    def test_install_pypi_packages_propagates_unrelated_grpc_exceptions(self):
+        for exc in (
+            SparkConnectGrpcException("gRPC failure"),
+            SparkConnectGrpcException("UNAVAILABLE: connection reset"),
+            IllegalArgumentException("Some unrelated invalid argument"),
+            UnknownException(
+                "Session changed",
+                errorClass="INVALID_HANDLE.SESSION_CHANGED",
+            ),
+        ):
+            with self.subTest(
+                exc=type(exc).__name__, msg=getattr(exc, "_message", None)
+            ):
+                client = mock.Mock()
+                client.execute_command.side_effect = exc
+                with self.assertRaises(SparkConnectGrpcException) as ctx:
+                    install_pypi_packages(
+                        client, ["roman"], command=INSTALL_PACKAGES_COMMAND
+                    )
+                self.assertIs(ctx.exception, exc)
+                client.execute_command.assert_called_once()
 
     def test_install_pypi_packages_raises_on_io_and_pixi_failures(self):
         for failure_lines, expected_pattern in (
@@ -136,45 +255,86 @@ class PyPiArtifactsTest(unittest.TestCase):
         ):
             with self.subTest(failure_lines=failure_lines):
                 client = mock.Mock()
-                props = mock.Mock()
-                props.sql_command_result.local_relation.data = _arrow_lines(
+                client.execute_command.return_value = _arrow_response(
                     failure_lines
-                )
-                client.execute_command.return_value = (
-                    None,
-                    {"sql_command_result": props.sql_command_result},
-                    None,
                 )
                 with self.assertRaisesRegex(RuntimeError, expected_pattern):
                     install_pypi_packages(client, ["roman"])
 
     def test_install_pypi_packages_ignores_midline_failure_phrase(self):
         client = mock.Mock()
-        props = mock.Mock()
-        props.sql_command_result.local_relation.data = _arrow_lines(
+        client.execute_command.return_value = _arrow_response(
             [
                 "Collecting roman",
                 "  note: Pip install failed previously but recovered",
                 "Successfully installed roman-4.0",
             ]
         )
-        client.execute_command.return_value = (
-            None,
-            {"sql_command_result": props.sql_command_result},
-            None,
-        )
 
         output = install_pypi_packages(client, ["roman"])
         self.assertIn("Successfully installed roman-4.0", output)
 
+    def test_install_pypi_packages_empty_arrow_nulls_and_schema_only_output(
+        self,
+    ):
+        # 0-row Arrow IPC stream (valid schema bytes, zero rows).
+        client_zero_rows = mock.Mock()
+        client_zero_rows.execute_command.return_value = _arrow_response([])
+        self.assertEqual(install_pypi_packages(client_zero_rows, ["roman"]), "")
+
+        # Arrow column with None entries skips nulls cleanly.
+        client_with_nulls = mock.Mock()
+        client_with_nulls.execute_command.return_value = _arrow_response(
+            ["Collecting roman", None, "Successfully installed roman-4.0"]
+        )
+        self.assertEqual(
+            install_pypi_packages(client_with_nulls, ["roman"]),
+            "Collecting roman\nSuccessfully installed roman-4.0",
+        )
+
+        # 0-column Arrow IPC stream.
+        zero_col_table = pa.Table.from_pydict({}, schema=pa.schema([]))
+        sink = pa.BufferOutputStream()
+        with pa.ipc.RecordBatchStreamWriter(
+            sink, zero_col_table.schema
+        ) as writer:
+            writer.write_table(zero_col_table)
+        zero_col_props = mock.Mock()
+        zero_col_props.sql_command_result.local_relation.data = sink.getvalue()
+        client_zero_cols = mock.Mock()
+        client_zero_cols.execute_command.return_value = (
+            None,
+            {"sql_command_result": zero_col_props.sql_command_result},
+            None,
+        )
+        self.assertEqual(install_pypi_packages(client_zero_cols, ["roman"]), "")
+
+        # Empty LocalRelation with schema set and empty data bytes.
+        client_schema_only = mock.Mock()
+        relation = pb2.Relation(
+            local_relation=pb2.LocalRelation(
+                schema='{"type":"struct","fields":[{"name":"output","type":"string"}]}'
+            )
+        )
+        client_schema_only.execute_command.return_value = (
+            None,
+            {"sql_command_result": relation},
+            None,
+        )
+        self.assertEqual(
+            install_pypi_packages(client_schema_only, ["roman"]), ""
+        )
+
     def test_install_pypi_packages_missing_or_null_properties(self):
         empty_result = mock.Mock()
         empty_result.local_relation.data = b""
+        empty_proto = pb2.Relation(local_relation=pb2.LocalRelation())
         for bad_props in (
             None,
             {},
             {"sql_command_result": None},
             {"sql_command_result": empty_result},
+            {"sql_command_result": empty_proto},
         ):
             with self.subTest(bad_props=bad_props):
                 client = mock.Mock()

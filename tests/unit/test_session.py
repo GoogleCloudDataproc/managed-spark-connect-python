@@ -306,16 +306,26 @@ class ManagedSparkSessionBuilderTests(unittest.TestCase):
                 mock_install_pypi.side_effect = None
 
                 # Do install if earlier addArtifacts resulted in failure
+                from google.cloud.managed_spark_connect.pypi_artifacts import (
+                    PIP_INSTALL_COMMAND,
+                )
+
                 session.addArtifacts("spacy", pypi=True)
                 mock_install_pypi.assert_called_with(
-                    session.client, ("spacy",), validate=True
+                    session.client,
+                    ("spacy",),
+                    validate=True,
+                    command=PIP_INSTALL_COMMAND,
                 )
                 self.assertEqual(mock_install_pypi.call_count, 3)
 
                 # Multiple packages
                 session.addArtifacts("spacy==1.2.3", "spacy", pypi=True)
                 mock_install_pypi.assert_called_with(
-                    session.client, ("spacy==1.2.3", "spacy"), validate=True
+                    session.client,
+                    ("spacy==1.2.3", "spacy"),
+                    validate=True,
+                    command=PIP_INSTALL_COMMAND,
                 )
                 self.assertEqual(mock_install_pypi.call_count, 4)
 
@@ -357,6 +367,152 @@ class ManagedSparkSessionBuilderTests(unittest.TestCase):
                     "Cannot add PyPI artifacts: no active Managed Spark session.",
                 ):
                     session.addArtifacts("spacy", pypi=True)
+        finally:
+            self.stopSession(mock_session_controller_client_instance, session)
+
+    @mock.patch("google.cloud.dataproc_v1.SessionControllerClient")
+    def test_pypi_add_artifacts_dispatches_by_runtime_version_and_wraps_failures(
+        self,
+        mock_session_controller_client,
+    ):
+        import pyarrow as pa
+        from pyspark.errors.exceptions.connect import (
+            SparkConnectGrpcException,
+            UnknownException,
+        )
+        from google.cloud.managed_spark_connect.pypi_artifacts import (
+            INSTALL_PACKAGES_COMMAND,
+            PIP_INSTALL_COMMAND,
+        )
+
+        def _arrow_response(lines):
+            schema = pa.schema([pa.field("output", pa.string())])
+            table = pa.Table.from_arrays([lines], schema=schema)
+            sink = pa.BufferOutputStream()
+            with pa.ipc.RecordBatchStreamWriter(sink, table.schema) as writer:
+                writer.write_table(table)
+            props = mock.Mock()
+            props.sql_command_result.local_relation.data = sink.getvalue()
+            return (
+                None,
+                {"sql_command_result": props.sql_command_result},
+                None,
+            )
+
+        session = None
+        mock_session_controller_client_instance = (
+            mock_session_controller_client.return_value
+        )
+        try:
+            # Runtime 4.0 session (from server-resolved runtime_config.version):
+            # dispatches InstallPackages directly and wraps UnknownException.
+            mock_operation = mock.Mock()
+            session_response = Session()
+            session_response.runtime_info.endpoints = {
+                "Spark Connect Server": "sc://spark-connect-server.example.com:443"
+            }
+            session_response.runtime_config.version = "4.0.1"
+            session_response.uuid = "c002e4ef-fe5e-41a8-a157-160aa73e4f7f"
+            mock_operation.result.side_effect = [session_response]
+            mock_session_controller_client_instance.create_session.return_value = (
+                mock_operation
+            )
+            session = ManagedSparkSession.builder.getOrCreate()
+            self.assertEqual(
+                session._pypi_install_command(), INSTALL_PACKAGES_COMMAND
+            )
+
+            client_40 = mock.Mock()
+            client_40.execute_command.side_effect = UnknownException(
+                "Package installation failed with exit code 1:\n"
+                "Error: Because dp-non-existent-package was not found in "
+                "the package registry",
+                reason="java.lang.RuntimeException",
+                errorClass="",
+            )
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_40,
+            ):
+                with self.assertRaisesRegex(
+                    ManagedSparkConnectException,
+                    "Failed to install PyPI packages: "
+                    r"\(java\.lang\.RuntimeException\) "
+                    "Package installation failed with exit code 1:",
+                ):
+                    session.addArtifacts("dp-non-existent-package", pypi=True)
+            cmd_40 = client_40.execute_command.call_args[0][0]
+            self.assertEqual(
+                cmd_40.execute_external_command.command,
+                INSTALL_PACKAGES_COMMAND,
+            )
+
+            # Unrelated gRPC/transport SparkConnectGrpcException still propagates unwrapped.
+            client_err = mock.Mock()
+            grpc_err = SparkConnectGrpcException("UNAVAILABLE: connection lost")
+            client_err.execute_command.side_effect = grpc_err
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_err,
+            ):
+                with self.assertRaises(SparkConnectGrpcException) as ctx:
+                    session.addArtifacts("spacy", pypi=True)
+                self.assertIs(ctx.exception, grpc_err)
+
+            # Runtime 3.0 session: dispatches PipInstallPackages in 1 RPC and
+            # wraps Arrow-row failure in ManagedSparkConnectException.
+            session._runtime_version = "3.0.12"
+            self.assertEqual(
+                session._pypi_install_command(), PIP_INSTALL_COMMAND
+            )
+            client_30 = mock.Mock()
+            client_30.execute_command.return_value = _arrow_response(
+                [
+                    "ERROR: No matching distribution found for dp-non-existent-package",
+                    "Pip install failed with non-zero exit code: 1",
+                ]
+            )
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_30,
+            ):
+                with self.assertRaisesRegex(
+                    ManagedSparkConnectException,
+                    r"(?s)Failed to install PyPI packages: .*Pip install failed with non-zero exit code: 1",
+                ):
+                    session.addArtifacts("dp-non-existent-package", pypi=True)
+            client_30.execute_command.assert_called_once()
+            cmd_30 = client_30.execute_command.call_args[0][0]
+            self.assertEqual(
+                cmd_30.execute_external_command.command, PIP_INSTALL_COMMAND
+            )
+
+            # Without _runtime_version, transient _server_spark_version failure
+            # is not cached, while a non-empty version is cached across calls.
+            session._runtime_version = None
+            session._spark_version = None
+            with mock.patch.object(
+                session_module,
+                "_server_spark_version",
+                side_effect=[None, "4.2.0"],
+            ) as mock_spark_ver:
+                self.assertEqual(
+                    session._pypi_install_command(), PIP_INSTALL_COMMAND
+                )
+                self.assertEqual(
+                    session._pypi_install_command(), INSTALL_PACKAGES_COMMAND
+                )
+                self.assertEqual(
+                    session._pypi_install_command(), INSTALL_PACKAGES_COMMAND
+                )
+                self.assertEqual(mock_spark_ver.call_count, 2)
+                mock_spark_ver.assert_called_with(session)
         finally:
             self.stopSession(mock_session_controller_client_instance, session)
 
