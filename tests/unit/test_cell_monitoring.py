@@ -25,12 +25,6 @@ import weakref
 
 import grpc
 from pyspark.errors.exceptions.connect import SparkConnectGrpcException
-from pyspark.sql.connect.proto import (
-    base_pb2,
-    commands_pb2,
-    expressions_pb2,
-    relations_pb2,
-)
 from pyspark.sql.connect.shell.progress import StageInfo
 
 from google.cloud.managed_spark_connect import _cell_monitoring
@@ -1084,548 +1078,41 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             self.assertEqual(poller_created, [client])
 
 
-class _QueryAwarePoller(_FakePoller):
+class _RequestAwarePoller(_FakePoller):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.begun_queries: List[tuple[str, Any]] = []
+        self.begun_requests: List[tuple[str, Any]] = []
 
-    def begin_operation(self, operation_id: str, *, query: Any = None) -> bool:
+    def begin_operation(
+        self, operation_id: str, *, request: Any = None
+    ) -> bool:
         if not super().begin_operation(operation_id):
             return False
-        self.begun_queries.append((operation_id, query))
+        self.begun_requests.append((operation_id, request))
         return True
 
 
-class TestExtractOperationQueryAndForwarding(unittest.TestCase):
+class TestRequestForwarding(unittest.TestCase):
 
-    def _req_with_root(
-        self, rel: relations_pb2.Relation
-    ) -> base_pb2.ExecutePlanRequest:
-        return base_pb2.ExecutePlanRequest(plan=base_pb2.Plan(root=rel))
-
-    def _req_with_cmd(
-        self, cmd: commands_pb2.Command
-    ) -> base_pb2.ExecutePlanRequest:
-        return base_pb2.ExecutePlanRequest(plan=base_pb2.Plan(command=cmd))
-
-    def test_sql_command_pyspark4_and_legacy(self):
-        req_v4 = self._req_with_cmd(
-            commands_pb2.Command(
-                sql_command=commands_pb2.SqlCommand(
-                    input=relations_pb2.Relation(
-                        sql=relations_pb2.SQL(query="INSERT INTO t VALUES (1)")
-                    ),
-                    sql="LEGACY IGNORED",
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(req_v4),
-            "INSERT INTO t VALUES (1)",
-        )
-
-        req_v35 = self._req_with_cmd(
-            commands_pb2.Command(
-                sql_command=commands_pb2.SqlCommand(
-                    sql="CREATE TABLE t AS SELECT 1"
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(req_v35),
-            "CREATE TABLE t AS SELECT 1",
-        )
-
-    def test_relation_sql_direct_and_wrapped(self):
-        sql_rel = relations_pb2.Relation(
-            sql=relations_pb2.SQL(query="SELECT * FROM orders")
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(sql_rel)
-            ),
-            "SELECT * FROM orders",
-        )
-
-        show_rel = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(input=sql_rel)
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(show_rel)
-            ),
-            "SELECT * FROM orders",
-        )
-
-        limit_rel = relations_pb2.Relation(
-            limit=relations_pb2.Limit(input=sql_rel, limit=10)
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(limit_rel)
-            ),
-            "SELECT * FROM orders",
-        )
-
-        # %%sparksql HTML display pattern (`df.toDF('_c0', '_c1').selectExpr(...).limit(21)`)
-        # still unwraps cleanly to the underlying SQL query.
-        sparksql_html_rel = relations_pb2.Relation(
-            limit=relations_pb2.Limit(
-                limit=21,
-                input=relations_pb2.Relation(
-                    project=relations_pb2.Project(
-                        input=relations_pb2.Relation(
-                            to_df=relations_pb2.ToDF(
-                                input=sql_rel, column_names=["_c0", "_c1"]
-                            )
-                        )
-                    )
-                ),
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(sparksql_html_rel)
-            ),
-            "SELECT * FROM orders",
-        )
-
-        # Genuine PySpark transforms chained onto spark.sql(...) stay visibly
-        # distinguished as `sql(...).<ops>()` rather than masquerading as raw SQL.
-        count_expr = expressions_pb2.Expression(
-            unresolved_function=expressions_pb2.Expression.UnresolvedFunction(
-                function_name="count"
-            )
-        )
-        sum_expr = expressions_pb2.Expression(
-            unresolved_function=expressions_pb2.Expression.UnresolvedFunction(
-                function_name="sum"
-            )
-        )
-        sql_count_rel = relations_pb2.Relation(
-            aggregate=relations_pb2.Aggregate(
-                input=relations_pb2.Relation(
-                    filter=relations_pb2.Filter(input=sql_rel)
-                ),
-                aggregate_expressions=[count_expr],
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(sql_count_rel)
-            ),
-            "sql(SELECT * FROM orders).filter().count()",
-        )
-
-        sql_select_rel = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    project=relations_pb2.Project(input=sql_rel)
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(sql_select_rel)
-            ),
-            "sql(SELECT * FROM orders).select().show()",
-        )
-
-        sql_agg_rel = relations_pb2.Relation(
-            aggregate=relations_pb2.Aggregate(
-                input=sql_rel,
-                aggregate_expressions=[sum_expr],
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(sql_agg_rel)
-            ),
-            "sql(SELECT * FROM orders).agg()",
-        )
-
-    def test_multiline_dedent_strip_and_length_cap(self):
-        raw = """
-            SELECT id, name
-            FROM users
-            WHERE active = true
-        """
-        req = self._req_with_root(
-            relations_pb2.Relation(sql=relations_pb2.SQL(query=raw))
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(req),
-            "SELECT id, name\nFROM users\nWHERE active = true",
-        )
-
-        long_sql = "SELECT " + "a" * 2500
-        req_long = self._req_with_root(
-            relations_pb2.Relation(sql=relations_pb2.SQL(query=long_sql))
-        )
-        extracted = _cell_monitoring.extract_operation_query(req_long)
-        assert extracted is not None
-        self.assertLessEqual(len(extracted), 2000)
-        self.assertTrue(extracted.endswith("..."))
-        self.assertTrue(extracted.startswith("SELECT aaa"))
-
-    def test_pure_dataframe_plans_and_duplicate_collapsing(self):
-        orders = relations_pb2.Relation(
-            read=relations_pb2.Read(
-                named_table=relations_pb2.Read.NamedTable(
-                    unparsed_identifier="db.orders"
-                )
-            )
-        )
-        chain = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    aggregate=relations_pb2.Aggregate(
-                        input=relations_pb2.Relation(
-                            filter=relations_pb2.Filter(input=orders)
-                        )
-                    )
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(chain)
-            ),
-            "table(db.orders).filter().groupBy().show()",
-        )
-
-        ds = relations_pb2.Relation(
-            read=relations_pb2.Read(
-                data_source=relations_pb2.Read.DataSource(
-                    format="parquet", paths=["gs://bucket/data"]
-                )
-            )
-        )
-        users = relations_pb2.Relation(
-            read=relations_pb2.Read(
-                named_table=relations_pb2.Read.NamedTable(
-                    unparsed_identifier="users"
-                )
-            )
-        )
-        joined = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    aggregate=relations_pb2.Aggregate(
-                        input=relations_pb2.Relation(
-                            join=relations_pb2.Join(left=ds, right=users)
-                        )
-                    )
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(joined)
-            ),
-            "read.parquet(gs://bucket/data).join(table(users)).groupBy().show()",
-        )
-
-        rng = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    aggregate=relations_pb2.Aggregate(
-                        input=relations_pb2.Relation(
-                            range=relations_pb2.Range(start=0, end=1000, step=1)
-                        )
-                    )
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(self._req_with_root(rng)),
-            "range(0, 1000).groupBy().show()",
-        )
-
-        local_df = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    sort=relations_pb2.Sort(
-                        input=relations_pb2.Relation(
-                            project=relations_pb2.Project(
-                                input=relations_pb2.Relation(
-                                    filter=relations_pb2.Filter(
-                                        input=relations_pb2.Relation(
-                                            local_relation=relations_pb2.LocalRelation()
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(local_df)
-            ),
-            "createDataFrame().filter().select().orderBy().show()",
-        )
-
-        # Consecutive duplicate transformations collapse into one.
-        dup_cols = relations_pb2.Relation(
-            show_string=relations_pb2.ShowString(
-                input=relations_pb2.Relation(
-                    with_columns=relations_pb2.WithColumns(
-                        input=relations_pb2.Relation(
-                            with_columns=relations_pb2.WithColumns(input=orders)
-                        )
-                    )
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(dup_cols)
-            ),
-            "table(db.orders).withColumn().show()",
-        )
-
-        # SetOp (union / intersect / except) and Catalog and CoGroupMap.
-        union_rel = relations_pb2.Relation(
-            set_op=relations_pb2.SetOperation(
-                left_input=orders,
-                right_input=users,
-                set_op_type=relations_pb2.SetOperation.SET_OP_TYPE_UNION,
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(union_rel)
-            ),
-            "table(db.orders).union(table(users))",
-        )
-
-        cogroup_rel = relations_pb2.Relation(
-            co_group_map=relations_pb2.CoGroupMap(input=orders, other=users)
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(
-                self._req_with_root(cogroup_rel)
-            ),
-            "table(db.orders).cogroup(table(users))",
-        )
-
-        cat_req = base_pb2.ExecutePlanRequest()
-        cat_req.plan.root.catalog.list_tables.SetInParent()
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(cat_req),
-            "catalog.list_tables()",
-        )
-
-    def test_write_and_other_commands(self):
-        sql_input = relations_pb2.Relation(
-            sql=relations_pb2.SQL(query="SELECT * FROM src")
-        )
-        df_input = relations_pb2.Relation(
-            filter=relations_pb2.Filter(
-                input=relations_pb2.Relation(
-                    read=relations_pb2.Read(
-                        named_table=relations_pb2.Read.NamedTable(
-                            unparsed_identifier="src"
-                        )
-                    )
-                )
-            )
-        )
-
-        # WriteOperation: table + SQL input
-        wo_table_sql = self._req_with_cmd(
-            commands_pb2.Command(
-                write_operation=commands_pb2.WriteOperation(
-                    input=sql_input,
-                    table=commands_pb2.WriteOperation.SaveTable(
-                        table_name="db.dst"
-                    ),
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(wo_table_sql),
-            "saveAsTable(db.dst): SELECT * FROM src",
-        )
-
-        # WriteOperation: path + format + DataFrame input
-        wo_path_df = self._req_with_cmd(
-            commands_pb2.Command(
-                write_operation=commands_pb2.WriteOperation(
-                    input=df_input,
-                    source="parquet",
-                    path="gs://bucket/out",
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(wo_path_df),
-            "table(src).filter().write.parquet(gs://bucket/out)",
-        )
-
-        # WriteOperationV2: DataFrame input & SQL input
-        wo2_df = self._req_with_cmd(
-            commands_pb2.Command(
-                write_operation_v2=commands_pb2.WriteOperationV2(
-                    input=df_input, table_name="cat.db.tbl"
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(wo2_df),
-            "table(src).filter().writeTo(cat.db.tbl)",
-        )
-
-        wo2_sql = self._req_with_cmd(
-            commands_pb2.Command(
-                write_operation_v2=commands_pb2.WriteOperationV2(
-                    input=sql_input, table_name="cat.db.tbl"
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(wo2_sql),
-            "writeTo(cat.db.tbl): SELECT * FROM src",
-        )
-
-        # CreateDataFrameView (temp and global)
-        view_temp = self._req_with_cmd(
-            commands_pb2.Command(
-                create_dataframe_view=commands_pb2.CreateDataFrameViewCommand(
-                    name="v_local", is_global=False
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(view_temp),
-            "createTempView(v_local)",
-        )
-
-        view_global = self._req_with_cmd(
-            commands_pb2.Command(
-                create_dataframe_view=commands_pb2.CreateDataFrameViewCommand(
-                    name="v_global", is_global=True
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(view_global),
-            "createGlobalTempView(v_global)",
-        )
-
-        # WriteStreamOperationStart
-        ws_req = self._req_with_cmd(
-            commands_pb2.Command(
-                write_stream_operation_start=commands_pb2.WriteStreamOperationStart(
-                    table_name="events_sink"
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(ws_req),
-            "writeStream(events_sink)",
-        )
-
-        # MergeIntoTableCommand
-        merge_req = self._req_with_cmd(
-            commands_pb2.Command(
-                merge_into_table_command=commands_pb2.MergeIntoTableCommand(
-                    target_table_name="db.target"
-                )
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(merge_req),
-            "MERGE INTO db.target",
-        )
-
-        # CheckpointCommand (local & regular)
-        cp_local = self._req_with_cmd(
-            commands_pb2.Command(
-                checkpoint_command=commands_pb2.CheckpointCommand(local=True)
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(cp_local),
-            "localCheckpoint",
-        )
-        cp_reg = self._req_with_cmd(
-            commands_pb2.Command(
-                checkpoint_command=commands_pb2.CheckpointCommand(local=False)
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(cp_reg),
-            "checkpoint",
-        )
-
-        # MlCommand
-        ml_req = base_pb2.ExecutePlanRequest()
-        ml_req.plan.command.ml_command.fit.SetInParent()
-        self.assertEqual(
-            _cell_monitoring.extract_operation_query(ml_req),
-            "ml.fit",
-        )
-
-    def test_empty_none_mock_malformed_and_deep_plan(self):
-        self.assertIsNone(_cell_monitoring.extract_operation_query(None))
-        self.assertIsNone(
-            _cell_monitoring.extract_operation_query(
-                base_pb2.ExecutePlanRequest()
-            )
-        )
-        self.assertIsNone(
-            _cell_monitoring.extract_operation_query(mock.MagicMock())
-        )
-        self.assertIsNone(
-            _cell_monitoring.extract_operation_query(
-                types.SimpleNamespace(plan=types.SimpleNamespace())
-            )
-        )
-
-        class _ExplodingReq:
-
-            @property
-            def plan(self):
-                raise RuntimeError("boom")
-
-        self.assertIsNone(
-            _cell_monitoring.extract_operation_query(_ExplodingReq())
-        )
-
-        # Cyclic/deeply nested relation (>64) terminates cleanly without infinite loop.
-        cyclic_rel = types.SimpleNamespace(
-            WhichOneof=lambda name: "filter" if name == "rel_type" else None
-        )
-        cyclic_rel.filter = types.SimpleNamespace(input=cyclic_rel)
-        cyclic_plan = types.SimpleNamespace(
-            WhichOneof=lambda name: "root" if name == "op_type" else None,
-            root=cyclic_rel,
-        )
-        res = _cell_monitoring.extract_operation_query(
-            types.SimpleNamespace(plan=cyclic_plan)
-        )
-        self.assertEqual(res, "filter()")
-
-    def test_bridge_begin_operation_query_and_legacy_fallback(self):
-        # 1. Query-aware poller receives query kwarg.
-        aware_pollers: List[_QueryAwarePoller] = []
+    def test_bridge_begin_operation_request_and_legacy_fallback(self):
+        # 1. Request-aware poller receives request kwarg; request=None uses 1-arg call.
+        aware_pollers: List[_RequestAwarePoller] = []
         fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
         fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
-            aware_pollers.append(_QueryAwarePoller(client, **kw))
+            aware_pollers.append(_RequestAwarePoller(client, **kw))
             or aware_pollers[-1]
         )
+        req1 = object()
         with mock.patch.dict(
             sys.modules, {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod}
         ):
             bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
-            self.assertTrue(bridge.begin_operation("op-1", query="SELECT 1"))
+            self.assertTrue(bridge.begin_operation("op-1", request=req1))
+            self.assertTrue(bridge.begin_operation("op-none"))
             self.assertEqual(
-                aware_pollers[0].begun_queries, [("op-1", "SELECT 1")]
+                aware_pollers[0].begun_requests,
+                [("op-1", req1), ("op-none", None)],
             )
 
         # 2. Legacy 1-arg poller (_FakePoller) falls back gracefully on TypeError.
@@ -1645,14 +1132,16 @@ class TestExtractOperationQueryAndForwarding(unittest.TestCase):
                 mock.MagicMock()
             )
             self.assertTrue(
-                bridge_legacy.begin_operation("op-2", query="SELECT 2")
+                bridge_legacy.begin_operation("op-2", request=object())
             )
             self.assertEqual(legacy_pollers[0].begun, ["op-2"])
 
         # 3. Unrelated TypeError is NOT silently retried as 1-arg.
         class _BrokenTypeErrorPoller(_FakePoller):
 
-            def begin_operation(self, operation_id: str, *, query=None) -> bool:
+            def begin_operation(
+                self, operation_id: str, *, request: Any = None
+            ) -> bool:
                 raise TypeError("unrelated internal error")
 
         fake_mod_err = types.ModuleType(
@@ -1669,14 +1158,14 @@ class TestExtractOperationQueryAndForwarding(unittest.TestCase):
                 mock.MagicMock()
             )
             self.assertFalse(
-                bridge_err.begin_operation("op-3", query="SELECT 3")
+                bridge_err.begin_operation("op-3", request=object())
             )
 
-    def test_execute_and_monitored_stream_forward_extracted_query(self):
-        created_pollers: List[_QueryAwarePoller] = []
+    def test_execute_and_monitored_stream_forward_request(self):
+        created_pollers: List[_RequestAwarePoller] = []
         fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
         fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
-            created_pollers.append(_QueryAwarePoller(client, **kw))
+            created_pollers.append(_RequestAwarePoller(client, **kw))
             or created_pollers[-1]
         )
 
@@ -1701,14 +1190,21 @@ class TestExtractOperationQueryAndForwarding(unittest.TestCase):
             session._register_progress_execution_handler()
             self.addCleanup(session._close_client)
 
-            # _execute forwards extracted query
+            # Lazy SQL skips monitoring entirely.
+            req_lazy = session.client._execute_plan_request_with_metadata()
+            req_lazy.plan.command.sql_command.input.sql.query = (
+                "SELECT * FROM events"
+            )
+            self.assertEqual(session.client._execute(req_lazy, {}), "ok")
+
+            # _execute forwards the exact ExecutePlanRequest.
             req_exec = session.client._execute_plan_request_with_metadata()
             req_exec.plan.command.sql_command.input.sql.query = (
                 "INSERT INTO dst VALUES (1)"
             )
             self.assertEqual(session.client._execute(req_exec, {}), "ok")
 
-            # _execute_and_fetch_as_iterator forwards extracted query
+            # _execute_and_fetch_as_iterator forwards the exact ExecutePlanRequest.
             req_stream = session.client._execute_plan_request_with_metadata()
             req_stream.plan.root.show_string.input.sql.query = (
                 "SELECT * FROM events"
@@ -1724,29 +1220,12 @@ class TestExtractOperationQueryAndForwarding(unittest.TestCase):
 
             self.assertEqual(len(created_pollers), 1)
             self.assertEqual(
-                created_pollers[0].begun_queries,
+                created_pollers[0].begun_requests,
                 [
-                    (req_exec.operation_id, "INSERT INTO dst VALUES (1)"),
-                    (req_stream.operation_id, "SELECT * FROM events"),
+                    (req_exec.operation_id, req_exec),
+                    (req_stream.operation_id, req_stream),
                 ],
             )
-
-    def test_which_oneof_invalid_oneof_name_returns_none(self):
-        # Real protobuf raises ValueError for unknown oneof group names.
-        self.assertIsNone(
-            _cell_monitoring._which_oneof(
-                relations_pb2.Relation(), "nonexistent_oneof"
-            )
-        )
-        # Fallback formatting still succeeds if a nested message lacks an expected oneof.
-        bad_read = types.SimpleNamespace(
-            WhichOneof=lambda _name: (_ for _ in ()).throw(
-                ValueError("Protocol message has no oneof.")
-            )
-        )
-        self.assertEqual(
-            _cell_monitoring._format_read_relation(bad_read), "read()"
-        )
 
 
 if __name__ == "__main__":
