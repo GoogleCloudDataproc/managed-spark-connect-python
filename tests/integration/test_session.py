@@ -405,6 +405,126 @@ def test_add_artifacts_pypi_package():
     connect_session.stop()
 
 
+def _find_live_proxy(spark):
+    """Unwrap interceptor layers on ``spark`` to locate its local proxy."""
+    client = getattr(spark, "client", None) or getattr(spark, "_client", None)
+    ch = getattr(client, "_channel", None)
+    for _ in range(8):
+        if ch is None:
+            return None
+        if hasattr(ch, "_proxy"):
+            return ch._proxy
+        ch = getattr(ch, "_channel", None)
+    return None
+
+
+def _recv_http_headers(sock):
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def test_local_proxy_auth_rejects_unauthenticated_and_reconnects_live(
+    connect_session, monkeypatch
+):
+    """Verify the live session's local proxy enforces HTTP CONNECT auth and
+    transparently re-authenticates on reconnect even under hostile proxy env."""
+    import socket
+    import grpc
+    from pyspark.sql.connect import proto
+    from pyspark.sql.connect.proto import base_pb2_grpc
+    from google.cloud.dataproc_spark_connect.client import proxy as proxy_mod
+
+    live_proxy = _find_live_proxy(connect_session)
+    assert live_proxy is not None, "Expected ProxiedChannel with local proxy"
+    assert connect_session.range(1).count() == 1
+    port = live_proxy.port
+
+    # 1. Raw HTTP GET is rejected with 405 Method Not Allowed.
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.settimeout(5)
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert b"405 Method Not Allowed" in _recv_http_headers(sock)
+
+    # 2. HTTP CONNECT with missing or wrong Proxy-Authorization gets 407.
+    for req in (
+        (
+            f"CONNECT {proxy_mod._HTTP_CONNECT_TARGET} HTTP/1.1\r\n"
+            f"Host: {proxy_mod._HTTP_CONNECT_TARGET}\r\n\r\n"
+        ).encode("ascii"),
+        (
+            f"CONNECT {proxy_mod._HTTP_CONNECT_TARGET} HTTP/1.1\r\n"
+            "Proxy-Authorization: Basic d3Jvbmc6dG9rZW4=\r\n\r\n"
+        ).encode("ascii"),
+    ):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(req)
+            assert b"407 Proxy Authentication Required" in _recv_http_headers(
+                sock
+            )
+
+    # 3. Direct unauthenticated gRPC channel and wrong-secret HTTP CONNECT gRPC
+    # channel are both rejected.
+    session_id = DataprocSparkSession._active_s8s_session_uuid
+    for extra_opts in (
+        [],
+        [
+            ("grpc.http_connect_server", proxy_mod._HTTP_CONNECT_TARGET),
+            (
+                "grpc.http_connect_headers",
+                "Proxy-Authorization:Basic d3Jvbmc6dG9rZW4=",
+            ),
+        ],
+    ):
+        with grpc.insecure_channel(
+            f"127.0.0.1:{port}",
+            options=[
+                ("grpc.enable_http_proxy", 0),
+                ("grpc.address_http_proxy_enabled_addresses", ""),
+                *extra_opts,
+            ],
+        ) as bad_ch:
+            stub = base_pb2_grpc.SparkConnectServiceStub(bad_ch)
+            with pytest.raises(grpc.RpcError) as exc_info:
+                stub.Config(
+                    proto.ConfigRequest(session_id=session_id), timeout=3
+                )
+            assert exc_info.value.code() in (
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+            )
+
+    # 4. Drop active local proxy connections under hostile gRPC proxy env vars
+    # (routing 127.0.0.1 to a dead proxy while leaving GCP control-plane APIs
+    # direct) and verify the live session transparently reconnects.
+    with monkeypatch.context() as m:
+        m.setenv("http_proxy", "http://127.0.0.1:1")
+        m.setenv("grpc_proxy", "http://127.0.0.1:1")
+        gcp_no_proxy = (
+            "googleapis.com,.googleapis.com,"
+            "googleusercontent.com,.googleusercontent.com"
+        )
+        m.setenv("no_proxy", gcp_no_proxy)
+        m.setenv("no_grpc_proxy", gcp_no_proxy)
+        m.setenv("GRPC_ADDRESS_HTTP_PROXY", "127.0.0.1:1")
+        m.setenv("GRPC_ADDRESS_HTTP_PROXY_ENABLED_ADDRESSES", "127.0.0.1/32")
+        m.setenv("SPARK_CONNECT_AUTHENTICATE_TOKEN", "unrelated-token")
+
+        conns_before = live_proxy._conn_number
+        with live_proxy._conn_lock:
+            clients = list(live_proxy._active_client_sockets)
+        assert clients, "Expected at least one active local proxy connection"
+        proxy_mod._shutdown_and_close(*clients)
+
+        assert connect_session.range(5).count() == 5
+        assert live_proxy._conn_number > conns_before
+
+
 def test_sql_functions(connect_session):
     """Test basic SQL functions like col(), sum(), count(), etc."""
     # Import SparkConnect-compatible functions
