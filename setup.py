@@ -20,7 +20,7 @@ long_description = (this_directory / "README.md").read_text()
 
 setup(
     name="dataproc-spark-connect",
-    version="0.9.0",
+    version="0.9.1",
     description="Dataproc client library for Spark Connect",
     long_description=long_description,
     author="Google LLC",
