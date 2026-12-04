@@ -41,7 +41,8 @@ class ManagedSparkMagics(Magics):
             print(f"Installing packages: {packages}")
             output = self._run_command(packages, session)
 
-            print(output)
+            if output:
+                print(output)
             print("Finished installing packages.")
         except Exception as e:
             raise RuntimeError(f"Failed to install packages: {e}") from e

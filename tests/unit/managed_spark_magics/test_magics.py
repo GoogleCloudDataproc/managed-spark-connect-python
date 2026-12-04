@@ -18,9 +18,11 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 import pyarrow as pa
+from pyspark.errors.exceptions.connect import UnknownException
 import pyspark.sql.connect.proto as pb2
 from google.cloud.managed_spark_connect import ManagedSparkSession
 from google.cloud.managed_spark_connect.pypi_artifacts import (
+    INSTALL_PACKAGES_COMMAND,
     PIP_INSTALL_COMMAND,
 )
 from google.cloud.managed_spark_magics import ManagedSparkMagics
@@ -117,7 +119,7 @@ class ManagedSparkMagicsTest(unittest.TestCase):
         self.assertIsInstance(call_args, pb2.Command)
         self.assertEqual(
             call_args.execute_external_command.command,
-            PIP_INSTALL_COMMAND,
+            INSTALL_PACKAGES_COMMAND,
         )
         self.assertEqual(
             call_args.execute_external_command.options["0"], "pandas"
@@ -131,6 +133,105 @@ class ManagedSparkMagicsTest(unittest.TestCase):
         self.assertIn("Collecting pandas", output)
         self.assertIn("Successfully installed pandas", output)
         self.assertIn("Finished installing packages.", output)
+
+    def test_dpip_install_packages_runtime_3_fallback(self):
+        mock_session = mock.Mock(spec=ManagedSparkSession)
+        mock_session.client = mock.Mock()
+
+        def _resp(lines):
+            props = mock.Mock()
+            props.sql_command_result.local_relation.data = (
+                self._create_mock_arrow_binary(lines)
+            )
+            return (
+                None,
+                {"sql_command_result": props.sql_command_result},
+                None,
+            )
+
+        mock_session.client.execute_command.side_effect = [
+            _resp(
+                [
+                    "Command InstallPackages is not supported. "
+                    "Available commands: PipInstallPackages"
+                ]
+            ),
+            _resp(["Collecting pandas", "Successfully installed pandas"]),
+            _resp(["Collecting roman", "Successfully installed roman"]),
+        ]
+        self.shell.user_ns["spark"] = mock_session
+
+        f = io.StringIO()
+        with redirect_stdout(f):
+            self.magics.dpip("install pandas")
+            self.magics.dpip("install roman")
+
+        commands = [
+            call[0][0].execute_external_command.command
+            for call in mock_session.client.execute_command.call_args_list
+        ]
+        self.assertEqual(
+            commands,
+            [
+                INSTALL_PACKAGES_COMMAND,
+                PIP_INSTALL_COMMAND,
+                PIP_INSTALL_COMMAND,
+            ],
+        )
+        output = f.getvalue()
+        self.assertIn("Successfully installed pandas", output)
+        self.assertIn("Successfully installed roman", output)
+
+    def test_dpip_install_failure_runtime_4_server_exception(self):
+        mock_session = mock.Mock(spec=ManagedSparkSession)
+        mock_session.client = mock.Mock()
+        mock_session.client.execute_command.side_effect = UnknownException(
+            "Package installation failed with exit code 1:\n"
+            "Error: Because dp-non-existent-package was not found in the "
+            "package registry",
+            reason="java.lang.RuntimeException",
+            server_stacktrace="java.lang.RuntimeException\n\tat DataprocCommandRunner",
+            display_server_stacktrace=True,
+        )
+        self.shell.user_ns["spark"] = mock_session
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.magics.dpip("install dp-non-existent-package")
+        self.assertIn(
+            "Failed to install packages: Package installation failed with exit code 1:",
+            str(ctx.exception),
+        )
+        self.assertIn(
+            "not found in the package registry",
+            str(ctx.exception),
+        )
+        self.assertNotIn("JVM stacktrace:", str(ctx.exception))
+
+    def test_dpip_install_empty_output(self):
+        mock_session = mock.Mock(spec=ManagedSparkSession)
+        mock_session.client = mock.Mock()
+        properties = mock.Mock()
+        properties.sql_command_result.local_relation.data = (
+            self._create_mock_arrow_binary([])
+        )
+        mock_session.client.execute_command.return_value = (
+            None,
+            {"sql_command_result": properties.sql_command_result},
+            None,
+        )
+        self.shell.user_ns["spark"] = mock_session
+
+        f = io.StringIO()
+        with redirect_stdout(f):
+            self.magics.dpip("install roman")
+        self.assertEqual(
+            f.getvalue().splitlines(),
+            [
+                "Active session found: spark",
+                "Installing packages: ['roman']",
+                "Finished installing packages.",
+            ],
+        )
 
     def test_dpip_install_failure(self):
         mock_session = mock.Mock(spec=ManagedSparkSession)
