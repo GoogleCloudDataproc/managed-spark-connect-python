@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.4.1](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.4.0...v2.4.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **auth:** invalidate cached ADC credentials and clients on file change or auth error ([#248](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/248)) ([0dd0726](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/0dd0726b421de41345e4eec7e9bb0bff05cfdb1f))
+* **grpc:** silence fork noise after early grpc import and remaining forks ([#249](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/249)) ([a446c74](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/a446c74ed4064b53a8d3e4ac054e43ede6848502))
+
 ## [2.4.0](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.3.1...v2.4.0) (2026-12-02)
 
 
