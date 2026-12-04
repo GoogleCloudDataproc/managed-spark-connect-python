@@ -347,11 +347,21 @@ def test_forward_connection_sets_socket_timeout_constant():
     ws_cm = mock.MagicMock()
     ws_cm.__enter__.return_value = mock.MagicMock()
     with (
+        mock.patch.object(
+            proxy, "authenticate_connect_handshake", return_value=b""
+        ),
         mock.patch.object(proxy, "connect_tcp_bridge", return_value=ws_cm),
         mock.patch.object(proxy, "connect_sockets") as connect_sockets,
     ):
-        proxy.forward_connection(1, conn, ("127.0.0.1", 1), "h")
+        proxy.forward_connection(
+            1,
+            conn,
+            ("127.0.0.1", 1),
+            "h",
+            expected_proxy_auth="Basic bXNjOnRlc3Q=",
+        )
     conn.settimeout.assert_called_once_with(proxy.SOCKET_TIMEOUT_S)
+    conn.sendall.assert_called_once_with(proxy._HTTP_200_RESPONSE)
     assert proxy.SOCKET_TIMEOUT_S == 10
     args = connect_sockets.call_args
     assert args.args[:4] == (1, conn, mock.ANY, None)
@@ -386,10 +396,20 @@ def test_forward_connection_passes_span_and_recorder_when_enabled(inst):
     ws_cm = mock.MagicMock()
     ws_cm.__enter__.return_value = mock.MagicMock()
     with (
+        mock.patch.object(
+            proxy, "authenticate_connect_handshake", return_value=b""
+        ),
         mock.patch.object(proxy, "connect_tcp_bridge", return_value=ws_cm),
         mock.patch.object(proxy, "connect_sockets") as connect_sockets,
     ):
-        proxy.forward_connection(1, conn, ("127.0.0.1", 1), "h", inst.recorder)
+        proxy.forward_connection(
+            1,
+            conn,
+            ("127.0.0.1", 1),
+            "h",
+            inst.recorder,
+            expected_proxy_auth="Basic bXNjOnRlc3Q=",
+        )
     args = connect_sockets.call_args.args
     assert args[3].name == "proxy.connection"
     assert args[4] is inst.recorder

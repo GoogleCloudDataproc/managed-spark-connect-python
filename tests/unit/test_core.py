@@ -555,3 +555,43 @@ def test_direct_channel_uses_port_options_and_composite_credentials(
         fake_composite,
         options=getattr(builder, "_channel_options", None),
     )
+
+
+def test_proxied_channel_passes_connect_auth_options_and_clears_env_token(
+    monkeypatch,
+):
+    monkeypatch.setenv("SPARK_CONNECT_AUTHENTICATE_TOKEN", "ambient-secret")
+    channel = FakeChannel()
+    expected_opts = [
+        ("grpc.enable_http_proxy", 0),
+        ("grpc.address_http_proxy_enabled_addresses", ""),
+        ("grpc.http_connect_server", "managed-spark-connect-proxy.invalid:443"),
+        ("grpc.http_connect_headers", "Proxy-Authorization:Basic bXNjOnNlYw=="),
+    ]
+    real_builder_cls = core.DefaultChannelBuilder
+    captured_builders = []
+
+    def make_builder(*args, **kwargs):
+        builder = real_builder_cls(*args, **kwargs)
+        captured_builders.append(builder)
+        builder.toChannel = mock.Mock(return_value=channel)
+        return builder
+
+    with (
+        mock.patch.object(core.proxy, "ManagedSparkSessionProxy") as proxy_cls,
+        mock.patch.object(
+            core, "DefaultChannelBuilder", side_effect=make_builder
+        ) as builder_cls,
+    ):
+        proxy_cls.return_value.port = 23456
+        proxy_cls.return_value.grpc_channel_options.return_value = expected_opts
+
+        ch = core.ProxiedChannel("example.com", None)
+
+    assert ch._proxied_connect_url == "sc://127.0.0.1:23456"
+    builder_cls.assert_called_once_with(
+        "sc://127.0.0.1:23456", channelOptions=expected_opts
+    )
+    (builder,) = captured_builders
+    assert builder.token is None
+    assert builder.secure is False
