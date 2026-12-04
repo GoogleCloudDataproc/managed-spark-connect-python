@@ -145,13 +145,26 @@ class SessionCellMonitorBridge:
                     return None
             return self._poller
 
-    def begin_operation(self, operation_id: Optional[str]) -> bool:
+    def begin_operation(
+        self,
+        operation_id: Optional[str],
+        *,
+        request: Any = None,
+    ) -> bool:
         if not operation_id or self._closed or _disabled_by_ipython_extras():
             return False
         poller = self._resolve_poller()
         if poller is None:
             return False
         try:
+            if request is not None:
+                try:
+                    return bool(
+                        poller.begin_operation(operation_id, request=request)
+                    )
+                except TypeError as exc:
+                    if "request" not in str(exc):
+                        raise
             return bool(poller.begin_operation(operation_id))
         except Exception:
             logger.debug(

@@ -1078,5 +1078,155 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             self.assertEqual(poller_created, [client])
 
 
+class _RequestAwarePoller(_FakePoller):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.begun_requests: List[tuple[str, Any]] = []
+
+    def begin_operation(
+        self, operation_id: str, *, request: Any = None
+    ) -> bool:
+        if not super().begin_operation(operation_id):
+            return False
+        self.begun_requests.append((operation_id, request))
+        return True
+
+
+class TestRequestForwarding(unittest.TestCase):
+
+    def test_bridge_begin_operation_request_and_legacy_fallback(self):
+        # 1. Request-aware poller receives request kwarg; request=None uses 1-arg call.
+        aware_pollers: List[_RequestAwarePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            aware_pollers.append(_RequestAwarePoller(client, **kw))
+            or aware_pollers[-1]
+        )
+        req1 = object()
+        with mock.patch.dict(
+            sys.modules, {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod}
+        ):
+            bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
+            self.assertTrue(bridge.begin_operation("op-1", request=req1))
+            self.assertTrue(bridge.begin_operation("op-none"))
+            self.assertEqual(
+                aware_pollers[0].begun_requests,
+                [("op-1", req1), ("op-none", None)],
+            )
+
+        # 2. Legacy 1-arg poller (_FakePoller) falls back gracefully on TypeError.
+        legacy_pollers: List[_FakePoller] = []
+        fake_mod_legacy = types.ModuleType(
+            _cell_monitoring._CELL_MONITOR_EXTENSION
+        )
+        fake_mod_legacy.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            legacy_pollers.append(_FakePoller(client, **kw))
+            or legacy_pollers[-1]
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod_legacy},
+        ):
+            bridge_legacy = _cell_monitoring.SessionCellMonitorBridge(
+                mock.MagicMock()
+            )
+            self.assertTrue(
+                bridge_legacy.begin_operation("op-2", request=object())
+            )
+            self.assertEqual(legacy_pollers[0].begun, ["op-2"])
+
+        # 3. Unrelated TypeError is NOT silently retried as 1-arg.
+        class _BrokenTypeErrorPoller(_FakePoller):
+
+            def begin_operation(
+                self, operation_id: str, *, request: Any = None
+            ) -> bool:
+                raise TypeError("unrelated internal error")
+
+        fake_mod_err = types.ModuleType(
+            _cell_monitoring._CELL_MONITOR_EXTENSION
+        )
+        fake_mod_err.create_session_poller = (  # type: ignore[attr-defined]
+            lambda client, **kw: _BrokenTypeErrorPoller(client, **kw)
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod_err},
+        ):
+            bridge_err = _cell_monitoring.SessionCellMonitorBridge(
+                mock.MagicMock()
+            )
+            self.assertFalse(
+                bridge_err.begin_operation("op-3", request=object())
+            )
+
+    def test_execute_and_monitored_stream_forward_request(self):
+        created_pollers: List[_RequestAwarePoller] = []
+        fake_mod = types.ModuleType(_cell_monitoring._CELL_MONITOR_EXTENSION)
+        fake_mod.create_session_poller = lambda client, **kw: (  # type: ignore[attr-defined]
+            created_pollers.append(_RequestAwarePoller(client, **kw))
+            or created_pollers[-1]
+        )
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {_cell_monitoring._CELL_MONITOR_EXTENSION: fake_mod},
+            ),
+            mock.patch(
+                "pyspark.sql.connect.session.SparkSession._start_connect_server"
+            ),
+            mock.patch(
+                "pyspark.sql.connect.client.core.SparkConnectClient._execute",
+                return_value="ok",
+            ),
+            mock.patch(
+                "pyspark.sql.connect.client.core.SparkConnectClient._execute_and_fetch_as_iterator",
+                side_effect=lambda req, *a, **kw: iter(["row-1"]),
+            ),
+        ):
+            session = ManagedSparkSession("sc://localhost:15002")
+            session._register_progress_execution_handler()
+            self.addCleanup(session._close_client)
+
+            # Lazy SQL skips monitoring entirely.
+            req_lazy = session.client._execute_plan_request_with_metadata()
+            req_lazy.plan.command.sql_command.input.sql.query = (
+                "SELECT * FROM events"
+            )
+            self.assertEqual(session.client._execute(req_lazy, {}), "ok")
+
+            # _execute forwards the exact ExecutePlanRequest.
+            req_exec = session.client._execute_plan_request_with_metadata()
+            req_exec.plan.command.sql_command.input.sql.query = (
+                "INSERT INTO dst VALUES (1)"
+            )
+            self.assertEqual(session.client._execute(req_exec, {}), "ok")
+
+            # _execute_and_fetch_as_iterator forwards the exact ExecutePlanRequest.
+            req_stream = session.client._execute_plan_request_with_metadata()
+            req_stream.plan.root.show_string.input.sql.query = (
+                "SELECT * FROM events"
+            )
+            self.assertEqual(
+                list(
+                    session.client._execute_and_fetch_as_iterator(
+                        req_stream, {}
+                    )
+                ),
+                ["row-1"],
+            )
+
+            self.assertEqual(len(created_pollers), 1)
+            self.assertEqual(
+                created_pollers[0].begun_requests,
+                [
+                    (req_exec.operation_id, req_exec),
+                    (req_stream.operation_id, req_stream),
+                ],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
