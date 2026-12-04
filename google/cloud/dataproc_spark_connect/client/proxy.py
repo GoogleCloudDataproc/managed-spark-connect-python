@@ -13,23 +13,45 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import argparse
+import base64
 import contextlib
+import hmac
 import logging
+import secrets
 import socket
 import threading
+import time
 
 import websockets.sync.client as websocketclient
 
 from google import auth as googleauth
 from google.auth.transport import requests as googleauthrequests
 
-parser = argparse.ArgumentParser()
-parser.add_argument("port")
-parser.add_argument("target_host")
-
-
 logger = logging.getLogger(__name__)
+
+# Local HTTP CONNECT proxy authentication parameters.
+_HTTP_CONNECT_TARGET = "dataproc-spark-connect-proxy.invalid:443"
+_HTTP_CONNECT_TIMEOUT_S = 5.0
+_HTTP_CONNECT_MAX_HEADER_BYTES = 4096
+_PROXY_AUTH_USER = "dsc"
+
+_HTTP_200_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+_HTTP_400_RESPONSE = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+_HTTP_405_RESPONSE = (
+    b"HTTP/1.1 405 Method Not Allowed\r\n"
+    b"Allow: CONNECT\r\n"
+    b"Connection: close\r\n\r\n"
+)
+_HTTP_407_RESPONSE = (
+    b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+    b'Proxy-Authenticate: Basic realm="dataproc-spark-connect"\r\n'
+    b"Connection: close\r\n\r\n"
+)
+_HTTP_431_RESPONSE = (
+    b"HTTP/1.1 431 Request Header Fields Too Large\r\n"
+    b"Connection: close\r\n\r\n"
+)
+_HTTP_502_RESPONSE = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
 
 
 class bridged_socket(object):
@@ -153,52 +175,264 @@ def connect_sockets(conn_number, from_sock, to_sock):
     t2.join()
 
 
-def forward_connection(conn_number, conn, addr, target_host):
-    """Create a connection to the target and forward `conn` to it.
+class ProxyAuthError(PermissionError):
+    """An incoming local proxy connection failed HTTP CONNECT authentication."""
 
-    This method creates a socket-like object holding a connection to the given
-    target host, and then continuously streams bytes in both directions between
-    `conn` and that newly created connection.
 
-    Both the supplied incoming connection (`conn`) and the created outgoing
-    connection are automatically closed when this method terminates.
+def _make_proxy_auth_header(auth_token):
+    """Build the expected ``Proxy-Authorization`` header value for ``auth_token``."""
+    if not isinstance(auth_token, str) or not auth_token:
+        raise ValueError("auth_token must be a non-empty string")
+    if not all(0x21 <= ord(ch) <= 0x7E and ch != ":" for ch in auth_token):
+        raise ValueError(
+            "auth_token must contain only printable ASCII characters without ':'"
+        )
+    raw = f"{_PROXY_AUTH_USER}:{auth_token}".encode("ascii")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def _try_send_http_response(conn, payload):
+    """Best-effort send of a short HTTP error response before closing ``conn``."""
+    try:
+        conn.settimeout(1.0)
+        conn.sendall(payload)
+    except Exception:
+        pass
+
+
+def _shutdown_and_close(*socks):
+    """Shut down and close each socket, ignoring errors."""
+    for sock in socks:
+        shutdown = getattr(sock, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+class _PrefixedSocket:
+    """Socket wrapper that yields buffered pipelined bytes before calling ``recv``."""
+
+    def __init__(self, sock, prefix):
+        self._sock = sock
+        self._prefix = memoryview(prefix)
+
+    def recv(self, buf_size):
+        if self._prefix:
+            chunk = bytes(self._prefix[:buf_size])
+            self._prefix = self._prefix[len(chunk) :]
+            return chunk
+        return self._sock.recv(buf_size)
+
+    def send(self, data):
+        return self._sock.send(data)
+
+    def sendall(self, data):
+        return self._sock.sendall(data)
+
+    def shutdown(self, how):
+        return self._sock.shutdown(how)
+
+    def close(self):
+        return self._sock.close()
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def settimeout(self, value):
+        return self._sock.settimeout(value)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def authenticate_connect_handshake(
+    conn,
+    expected_proxy_auth,
+    expected_target=_HTTP_CONNECT_TARGET,
+    timeout_s=_HTTP_CONNECT_TIMEOUT_S,
+):
+    """Validate an HTTP ``CONNECT`` request with ``Proxy-Authorization``.
+
+    Reads one bounded HTTP/1.x ``CONNECT`` header block from ``conn`` within
+    ``timeout_s`` seconds and verifies the ``Proxy-Authorization`` header using
+    constant-time comparison before any upstream tunnel is opened. On failure,
+    attempts to send an appropriate HTTP 4xx response and raises
+    :class:`ProxyAuthError`.
+
+    Returns:
+        Any pipelined bytes that arrived immediately after ``\\r\\n\\r\\n``
+        (normally empty for gRPC's ``HttpConnectClientHandshaker``).
+    """
+    if (
+        not isinstance(expected_proxy_auth, str)
+        or not expected_proxy_auth
+        or not expected_proxy_auth.isascii()
+    ):
+        raise ValueError("expected_proxy_auth must be a non-empty ASCII string")
+
+    deadline = time.monotonic() + timeout_s
+    buf = bytearray()
+    header_end = -1
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProxyAuthError("HTTP CONNECT handshake timed out")
+        conn.settimeout(remaining)
+        try:
+            chunk = conn.recv(_HTTP_CONNECT_MAX_HEADER_BYTES - len(buf))
+        except (TimeoutError, socket.timeout) as exc:
+            raise ProxyAuthError("HTTP CONNECT handshake timed out") from exc
+        if not chunk:
+            raise ProxyAuthError(
+                "client closed before completing HTTP CONNECT handshake"
+            )
+        buf.extend(chunk)
+        header_end = buf.find(b"\r\n\r\n")
+        if header_end != -1:
+            break
+        if len(buf) >= _HTTP_CONNECT_MAX_HEADER_BYTES:
+            _try_send_http_response(conn, _HTTP_431_RESPONSE)
+            raise ProxyAuthError("HTTP CONNECT header exceeds maximum size")
+
+    raw_headers = bytes(buf[:header_end])
+    leftover = bytes(buf[header_end + 4 :])
+    try:
+        header_text = raw_headers.decode("ascii")
+    except UnicodeDecodeError as exc:
+        _try_send_http_response(conn, _HTTP_400_RESPONSE)
+        raise ProxyAuthError("non-ASCII bytes in HTTP CONNECT request") from exc
+
+    lines = header_text.split("\r\n")
+    if not lines or any("\r" in line or "\n" in line for line in lines):
+        _try_send_http_response(conn, _HTTP_400_RESPONSE)
+        raise ProxyAuthError("malformed HTTP CONNECT request")
+
+    parts = lines[0].split(" ")
+    if len(parts) != 3:
+        _try_send_http_response(conn, _HTTP_400_RESPONSE)
+        raise ProxyAuthError("malformed HTTP CONNECT request line")
+    method, target, version = parts
+    if method != "CONNECT":
+        _try_send_http_response(conn, _HTTP_405_RESPONSE)
+        raise ProxyAuthError("HTTP method must be CONNECT")
+    if target != expected_target or version not in ("HTTP/1.0", "HTTP/1.1"):
+        _try_send_http_response(conn, _HTTP_400_RESPONSE)
+        raise ProxyAuthError("invalid HTTP CONNECT target or version")
+
+    auth_value = None
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if not sep or not name or any(ch in name for ch in (" ", "\t")):
+            _try_send_http_response(conn, _HTTP_400_RESPONSE)
+            raise ProxyAuthError("malformed HTTP header")
+        if name.lower() == "proxy-authorization":
+            if auth_value is not None:
+                _try_send_http_response(conn, _HTTP_407_RESPONSE)
+                raise ProxyAuthError("duplicate Proxy-Authorization header")
+            auth_value = value.strip(" \t")
+
+    if auth_value is None or not hmac.compare_digest(
+        auth_value.encode("ascii"), expected_proxy_auth.encode("ascii")
+    ):
+        _try_send_http_response(conn, _HTTP_407_RESPONSE)
+        raise ProxyAuthError("missing or invalid Proxy-Authorization")
+
+    return leftover
+
+
+def forward_connection(
+    conn_number, conn, addr, target_host, expected_proxy_auth=None
+):
+    """Authenticate `conn`, open a bridge to `target_host`, and forward bytes.
+
+    Requires a valid HTTP ``CONNECT`` handshake carrying
+    ``expected_proxy_auth`` before acquiring Google Application Default
+    Credentials or opening the upstream WebSocket bridge. Both the supplied
+    incoming connection (`conn`) and the created outgoing connection are
+    automatically closed when this method terminates.
 
     This method should be run inside a daemon thread so that it will not
     block program termination.
     """
+    if not isinstance(expected_proxy_auth, str) or not expected_proxy_auth:
+        raise ValueError("expected_proxy_auth must be a non-empty string")
     with conn:
-        with connect_tcp_bridge(target_host) as websocket_conn:
+        leftover = authenticate_connect_handshake(conn, expected_proxy_auth)
+        try:
+            ws_cm = connect_tcp_bridge(target_host)
+        except Exception:
+            _try_send_http_response(conn, _HTTP_502_RESPONSE)
+            raise
+        with ws_cm as websocket_conn:
             backend_socket = bridged_socket(websocket_conn)
             # Set a timeout on how long we will allow send/recv calls to block
             #
             # The code that reads and writes to this connection will retry
             # on timeouts, so this is a safe change.
             conn.settimeout(10)
-            connect_sockets(conn_number, conn, backend_socket)
+            conn.sendall(_HTTP_200_RESPONSE)
+            client_socket = (
+                _PrefixedSocket(conn, leftover) if leftover else conn
+            )
+            connect_sockets(conn_number, client_socket, backend_socket)
 
 
 class DataprocSessionProxy(object):
-    """A TCP proxy for forwarding requests to Dataproc Serverless Sessions.
+    """An authenticated local TCP proxy for Dataproc Serverless Sessions.
 
-    Spark Connect clients connect to this proxy using the h2c (without-SSL)
-    protocol, and this proxy adds SSL by tunneling those connections over
-    an HTTPS/WebSocket connection to the backend server.
-
-    The tunneled requests are authenticated using the Google Application
-    Default Credentials.
+    Spark Connect clients connect to this proxy on ``127.0.0.1`` using gRPC's
+    HTTP ``CONNECT`` handshaker with a per-proxy 256-bit secret in
+    ``Proxy-Authorization`` (see :meth:`grpc_channel_options`), then speak
+    plaintext ``h2c`` once ``200 Connection Established`` is returned. This
+    proxy adds TLS and Google Application Default Credentials authentication
+    by tunneling those connections over ``wss://`` to the backend server.
     """
 
-    def __init__(self, port, target_host):
+    def __init__(self, port, target_host, auth_token=None):
         self._port = port
         self._target_host = target_host
+        self._auth_token = (
+            secrets.token_urlsafe(32) if auth_token is None else auth_token
+        )
+        self._expected_proxy_auth = _make_proxy_auth_header(self._auth_token)
         self._started = False
         self._killed = False
         self._conn_number = 0
+        self._frontend_socket = None
+        self._conn_lock = threading.Lock()
+        self._active_client_sockets = set()
 
     @property
     def port(self):
         """The local port the proxy is listening on"""
         return self._port
+
+    @property
+    def proxy_authorization(self):
+        """The ``Proxy-Authorization`` header value required by this proxy."""
+        return self._expected_proxy_auth
+
+    def grpc_channel_options(self):
+        """Return gRPC channel options that authenticate against this proxy."""
+        return [
+            ("grpc.enable_http_proxy", 0),
+            ("grpc.address_http_proxy_enabled_addresses", ""),
+            ("grpc.http_connect_server", _HTTP_CONNECT_TARGET),
+            (
+                "grpc.http_connect_headers",
+                f"Proxy-Authorization:{self._expected_proxy_auth}",
+            ),
+        ]
+
+    def authenticate_connection(self, conn):
+        """Run this proxy's HTTP ``CONNECT`` authentication handshake on ``conn``."""
+        return authenticate_connect_handshake(conn, self._expected_proxy_auth)
 
     def start(self, daemon=True):
         """Start the proxy.
@@ -214,56 +448,92 @@ class DataprocSessionProxy(object):
         t.start()
         s.acquire()
 
+    def _handle_connection(self, conn_number, conn, addr):
+        try:
+            forward_connection(
+                conn_number,
+                conn,
+                addr,
+                self._target_host,
+                expected_proxy_auth=self._expected_proxy_auth,
+            )
+        except ProxyAuthError as exc:
+            if not self._killed:
+                logger.warning(
+                    "Rejected unauthenticated proxy connection %s from %s: %s",
+                    conn_number,
+                    addr,
+                    exc,
+                )
+        except Exception:
+            if not self._killed:
+                logger.debug(
+                    "Proxy connection %s failed", conn_number, exc_info=True
+                )
+        finally:
+            _shutdown_and_close(conn)
+            with self._conn_lock:
+                self._active_client_sockets.discard(conn)
+
     def _run(self, s):
         with socket.create_server(("127.0.0.1", self._port)) as frontend_socket:
+            self._frontend_socket = frontend_socket
             if self._port == 0:
                 self._port = frontend_socket.getsockname()[1]
             s.release()
             while not self._killed:
-                conn, addr = frontend_socket.accept()
+                try:
+                    conn, addr = frontend_socket.accept()
+                except OSError:
+                    if self._killed:
+                        break
+                    raise
                 logger.debug(f"Accepted a connection from {addr}...")
                 self._conn_number += 1
+                with self._conn_lock:
+                    if self._killed:
+                        _shutdown_and_close(conn)
+                        break
+                    self._active_client_sockets.add(conn)
                 threading.Thread(
-                    target=forward_connection,
-                    args=[self._conn_number, conn, addr, self._target_host],
+                    target=self._handle_connection,
+                    args=[self._conn_number, conn, addr],
                     daemon=True,
                 ).start()
 
     def stop(self):
-        """Stop the proxy."""
-        self._killed = True
+        """Stop the proxy and close its sockets."""
+        with self._conn_lock:
+            self._killed = True
+            client_sockets = list(self._active_client_sockets)
+            self._active_client_sockets.clear()
+        if self._frontend_socket is not None:
+            _shutdown_and_close(self._frontend_socket)
+        _shutdown_and_close(*client_sockets)
 
 
 @contextlib.contextmanager
-def dataproc_session_proxy(port, target_host):
+def dataproc_session_proxy(port, target_host, auth_token=None):
     """Context manager for creating a Dataproc Session proxy.
 
     Usage:
         with dataproc_session_proxy(0, backend_hostname) as p:
            local_port = p.port
+           options = p.grpc_channel_options()
            ...
 
     Args:
         port: The local port to listen on. Use `0` to pick a free port.
         target_host: The backend to proxy connections to.
+        auth_token: Optional secret token for ``Proxy-Authorization``. If
+            omitted, a fresh 256-bit random token is generated.
 
     Returns:
         A context manager wrapping a DataprocSessionProxy instance.
     """
-    proxy = DataprocSessionProxy(port, target_host)
+    proxy = DataprocSessionProxy(port, target_host, auth_token=auth_token)
     try:
         proxy.start(daemon=False)
         yield proxy
     finally:
         proxy.stop()
-
-
-if __name__ == "__main__":
-    args = parser.parse_args()
-    with dataproc_session_proxy(int(args.port), args.target_host) as p:
-        print(f"Proxy listening on port {p.port}")
-        try:
-            while True:
-                pass
-        except KeyboardInterrupt:
-            pass
