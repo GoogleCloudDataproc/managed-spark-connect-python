@@ -19,7 +19,7 @@ import urllib.parse
 
 import google
 import grpc
-from pyspark.sql.connect.client import DefaultChannelBuilder
+from pyspark.sql.connect.client import ChannelBuilder, DefaultChannelBuilder
 
 from . import proxy
 from .proxy import get_default_credentials
@@ -428,9 +428,16 @@ class ProxiedChannel(grpc.Channel):
         )
         self._proxy.start()
         try:
-            self._proxied_connect_url = f"sc://localhost:{self._proxy.port}"
+            self._proxied_connect_url = f"sc://127.0.0.1:{self._proxy.port}"
+            builder = DefaultChannelBuilder(
+                self._proxied_connect_url,
+                channelOptions=self._proxy.grpc_channel_options(),
+            )
+            # Prevent an ambient SPARK_CONNECT_AUTHENTICATE_TOKEN env var from
+            # switching DefaultChannelBuilder into TLS mode against 127.0.0.1.
+            builder.set(ChannelBuilder.PARAM_TOKEN, None)
             self._wrapped = instrumentation_lib.wrap_channel(
-                DefaultChannelBuilder(self._proxied_connect_url).toChannel(),
+                builder.toChannel(),
                 recorder,
                 instrumentation_lib.INNER,
             )
