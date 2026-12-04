@@ -15,13 +15,93 @@ import importlib.metadata
 import importlib.util
 import os
 import sys
+import threading
 import warnings
 
-# gRPC C-core logs fork-handler noise at INFO; default it to ERROR. gRPC reads
-# the variable once, when it is first imported, so this only applies when this
-# package is imported before grpc; an explicit GRPC_VERBOSITY always wins.
-if "grpc" not in sys.modules:
-    os.environ.setdefault("GRPC_VERBOSITY", "ERROR")
+
+def _has_grpc_core_threads() -> bool:
+    """Return True if Linux /proc reports active gRPC C-core background threads."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        tids = os.listdir("/proc/self/task")
+    except OSError:
+        return False
+    for tid in tids:
+        try:
+            with open(
+                f"/proc/self/task/{tid}/comm",
+                "r",
+                encoding="utf-8",
+                errors="replace",
+            ) as f:
+                comm = f.read().strip()
+        except OSError:
+            continue
+        if comm.startswith("grpc") or comm in ("event_engine", "lifeguard"):
+            return True
+    return False
+
+
+def _grpc_runtime_started(cygrpc: object) -> bool:
+    """Return True if gRPC C-core may already have been initialized."""
+    if (
+        "grpc._channel" in sys.modules
+        or "grpc._server" in sys.modules
+        or "grpc._auth" in sys.modules
+    ):
+        return True
+    if getattr(cygrpc, "g_shutdown_handler_registered", False):
+        return True
+    if getattr(getattr(cygrpc, "_fork_state", None), "channels", None):
+        return True
+    poller_cls = getattr(cygrpc, "PollerCompletionQueue", None)
+    if isinstance(poller_cls, type):
+        for thread in threading.enumerate():
+            target = getattr(thread, "_target", None)
+            if isinstance(getattr(target, "__self__", None), poller_cls):
+                return True
+    if _has_grpc_core_threads():
+        return True
+    return False
+
+
+def _configure_default_grpc_verbosity() -> None:
+    """Default GRPC_VERBOSITY to ERROR before gRPC C-core initializes.
+
+    gRPC C-core logs fork-handler noise at INFO. When ``grpc`` is imported
+    ahead of this package (for example via ``from google.cloud.dataproc_v1
+    import Session``), ``grpc._cython.cygrpc`` caches ``ConfigVars`` on import,
+    so setting ``os.environ["GRPC_VERBOSITY"]`` alone has no effect. However,
+    C-core's ``grpc_init()`` (and ``gpr_log_verbosity_init()``) does not run
+    until the first channel, server, or call-credentials object is created, so
+    resetting ``ConfigVars`` before that point lets the default take effect.
+
+    An explicit ``GRPC_VERBOSITY`` always wins, and ``ConfigVars`` is never
+    reset once gRPC channels, servers, or aio pollers may already be running.
+    """
+    if "GRPC_VERBOSITY" in os.environ:
+        return
+    if "grpc" not in sys.modules:
+        os.environ["GRPC_VERBOSITY"] = "ERROR"
+        return
+    cygrpc = sys.modules.get("grpc._cython.cygrpc")
+    if cygrpc is None:
+        os.environ["GRPC_VERBOSITY"] = "ERROR"
+        return
+    if _grpc_runtime_started(cygrpc):
+        return
+    reset = getattr(cygrpc, "reset_grpc_config_vars", None)
+    if not callable(reset):
+        return
+    os.environ["GRPC_VERBOSITY"] = "ERROR"
+    try:
+        reset()
+    except Exception:
+        os.environ.pop("GRPC_VERBOSITY", None)
+
+
+_configure_default_grpc_verbosity()
 
 from . import _logging
 

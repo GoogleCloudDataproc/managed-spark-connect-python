@@ -688,6 +688,43 @@ class ProcLookupTest(IdeTestBase):
             run.call_args[0][0], ["ps", "-axo", "pid=,ppid=,comm="]
         )
 
+    def test_ps_lookup_uses_posix_spawn_kwargs_when_ps_resolved(self):
+        run = mock.Mock(return_value=types.SimpleNamespace(stdout="10 1 /a\n"))
+        with (
+            mock.patch.object(ide.os, "name", "posix"),
+            mock.patch.object(ide.shutil, "which", return_value="/bin/ps"),
+        ):
+            self.assertEqual(ide._ps_proc_lookup(run)(10).exe, "/a")
+        self.assertEqual(run.call_args.kwargs.get("executable"), "/bin/ps")
+        self.assertIs(run.call_args.kwargs.get("close_fds"), False)
+
+        run.reset_mock()
+        with (
+            mock.patch.object(ide.os, "name", "posix"),
+            mock.patch.object(ide.shutil, "which", return_value=None),
+        ):
+            self.assertEqual(ide._ps_proc_lookup(run)(10).exe, "/a")
+        self.assertNotIn("executable", run.call_args.kwargs)
+        self.assertNotIn("close_fds", run.call_args.kwargs)
+
+        run.reset_mock()
+        with (
+            mock.patch.object(ide.os, "name", "posix"),
+            mock.patch.object(ide.shutil, "which", return_value="./ps"),
+        ):
+            self.assertEqual(ide._ps_proc_lookup(run)(10).exe, "/a")
+        self.assertNotIn("executable", run.call_args.kwargs)
+        self.assertNotIn("close_fds", run.call_args.kwargs)
+
+        run.reset_mock()
+        with (
+            mock.patch.object(ide.os, "name", "nt"),
+            mock.patch.object(ide.shutil, "which", return_value="/bin/ps"),
+        ):
+            self.assertEqual(ide._ps_proc_lookup(run)(10).exe, "/a")
+        self.assertNotIn("executable", run.call_args.kwargs)
+        self.assertNotIn("close_fds", run.call_args.kwargs)
+
     def test_ps_lookup_end_to_end_with_nested_helpers(self):
         # Recorded `ps -axo pid=,ppid=,comm=` lines from macOS with VS Code
         # 1.142.0 open; nested Helper (Plugin) processes, app root moved into

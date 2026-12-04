@@ -75,6 +75,7 @@ from google.cloud.managed_spark_connect.client.proxy import (
     clear_credentials_cache,
     file_stat_stamp,
     get_default_credentials,
+    get_refreshed_credentials,
 )
 from google.cloud.managed_spark_connect.client.reattach_patch import (
     install_operation_abandoned_handler,
@@ -471,9 +472,25 @@ def clear_dataproc_caches() -> None:
     invalidate_s8s_session_active()
 
 
+def _prewarm_dataproc_credentials(creds: Any, recorder: Any = NOOP_RECORDER):
+    """Best-effort refresh cached ADC before opening a gRPC channel.
+
+    Refreshing synchronously on the calling thread prevents gRPC's
+    ``AuthMetadataPlugin`` from invoking ``creds.refresh()`` (which may fork
+    ``gcloud`` for external/workforce credentials) on a background thread while
+    an active RPC holds a gRPC ``ExecCtx``.
+    """
+    try:
+        return get_refreshed_credentials(recorder=recorder)
+    except Exception:
+        logger.debug("Credential pre-warm failed", exc_info=True)
+        return creds
+
+
 def _create_dataproc_client(
     client_cls: Any,
     client_options: Optional[ClientOptions] = None,
+    recorder: Any = NOOP_RECORDER,
 ) -> Any:
     """Create or return a cached Dataproc control-plane client instance."""
     resolved_transport = _resolve_dataproc_transport()
@@ -531,6 +548,19 @@ def _create_dataproc_client(
             _CLIENT_CACHE[cache_key] = (stamp, client)
             return client
         creds, _ = get_default_credentials()
+        if (
+            entry is not None
+            and entry[0] is creds
+            and getattr(creds, "valid", True)
+            and getattr(creds, "token", True)
+        ):
+            return entry[1]
+    # Refresh outside _CLIENT_CACHE_LOCK so token refresh I/O does not block
+    # unrelated client cache lookups; also refreshes expired cached credentials
+    # synchronously on the calling thread before the next gRPC RPC.
+    creds = _prewarm_dataproc_credentials(creds, recorder=recorder)
+    with _CLIENT_CACHE_LOCK:
+        entry = _CLIENT_CACHE.get(cache_key)
         if entry is not None and entry[0] is creds:
             return entry[1]
         client = client_cls(
@@ -544,11 +574,13 @@ def _create_dataproc_client(
 
 def _create_session_controller_client(
     client_options: Optional[ClientOptions] = None,
+    recorder: Any = NOOP_RECORDER,
 ) -> SessionControllerClient:
     """Create or return a cached Dataproc SessionControllerClient instance."""
     return _create_dataproc_client(
         dataproc_v1.SessionControllerClient,
         client_options=client_options,
+        recorder=recorder,
     )
 
 
@@ -1134,7 +1166,8 @@ class ManagedSparkSession(SparkSession):
             if self._session_controller_client is not None:
                 return self._session_controller_client
             client = _create_session_controller_client(
-                client_options=self._client_options
+                client_options=self._client_options,
+                recorder=self._recorder,
             )
             if _has_uncacheable_client_cert_options(self._client_options):
                 self._session_controller_client = client
@@ -1148,6 +1181,7 @@ class ManagedSparkSession(SparkSession):
             client = _create_dataproc_client(
                 dataproc_v1.SessionTemplateControllerClient,
                 client_options=self._client_options,
+                recorder=self._recorder,
             )
             if _has_uncacheable_client_cert_options(self._client_options):
                 self._session_template_controller_client = client
@@ -3231,7 +3265,8 @@ def terminate_s8s_session(
     state = None
     try:
         session_client = _create_session_controller_client(
-            client_options=client_options
+            client_options=client_options,
+            recorder=recorder,
         )
         with recorder.span("session.terminate_rpc"):
             session_client.terminate_session(terminate_session_request)
@@ -3468,7 +3503,8 @@ def _dead_session_detail(
             "dataproc.get_session", reason="check_new", new_client=True
         ):
             response = _create_session_controller_client(
-                client_options=client_options
+                client_options=client_options,
+                recorder=recorder,
             ).get_session(get_session_request)
     except NotFound:
         detail = _describe_inactive_session(session_name)

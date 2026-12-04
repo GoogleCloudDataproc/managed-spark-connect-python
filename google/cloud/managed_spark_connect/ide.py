@@ -30,9 +30,11 @@ import functools
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from typing import (
+    Any,
     Callable,
     Dict,
     Iterable,
@@ -227,13 +229,26 @@ def _ps_proc_lookup(run=subprocess.run) -> _ProcLookup:
 
     def load() -> Dict[int, _ProcInfo]:
         result: Dict[int, _ProcInfo] = {}
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": _PS_TIMEOUT_SECONDS,
+            "check": False,
+        }
+        # Resolve `ps` to an explicit path and leave `close_fds=False` on POSIX
+        # so Python takes `os.posix_spawn()` instead of `fork()`. `fork()` runs
+        # gRPC's pthread_atfork handlers (which log at INFO when a gRPC channel
+        # is active), whereas `posix_spawn()` bypasses them; Python creates FDs
+        # with O_CLOEXEC by default.
+        if os.name == "posix":
+            ps_exe = shutil.which("ps")
+            if ps_exe and os.path.isabs(ps_exe):
+                run_kwargs["executable"] = ps_exe
+                run_kwargs["close_fds"] = False
         try:
             out = run(
                 ["ps", "-axo", "pid=,ppid=,comm="],
-                capture_output=True,
-                text=True,
-                timeout=_PS_TIMEOUT_SECONDS,
-                check=False,
+                **run_kwargs,
             ).stdout
         except Exception:
             return result
