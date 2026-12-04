@@ -84,6 +84,7 @@ def fetch_session_template(
     *,
     project_id: Optional[str],
     region: Optional[str],
+    on_error: Optional[Callable[[Exception], None]] = None,
 ) -> Optional[SessionTemplate]:
     """Fetch a ``SessionTemplate`` best-effort, returning ``None`` on error."""
     if not template_name:
@@ -95,6 +96,8 @@ def fetch_session_template(
         request = GetSessionTemplateRequest(name=qualified_name)
         return get_client().get_session_template(request)
     except Exception as e:
+        if on_error is not None:
+            on_error(e)
         logger.debug(
             "Could not read session template %s: %s", qualified_name, e
         )
