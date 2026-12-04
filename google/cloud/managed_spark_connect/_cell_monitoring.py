@@ -100,7 +100,10 @@ def _which_oneof(msg: Any, oneof_name: str) -> Optional[str]:
     fn = getattr(msg, "WhichOneof", None)
     if not callable(fn):
         return None
-    val = fn(oneof_name)
+    try:
+        val = fn(oneof_name)
+    except ValueError:
+        return None
     return val if isinstance(val, str) and val else None
 
 

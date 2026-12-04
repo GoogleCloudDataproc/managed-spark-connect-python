@@ -1731,6 +1731,23 @@ class TestExtractOperationQueryAndForwarding(unittest.TestCase):
                 ],
             )
 
+    def test_which_oneof_invalid_oneof_name_returns_none(self):
+        # Real protobuf raises ValueError for unknown oneof group names.
+        self.assertIsNone(
+            _cell_monitoring._which_oneof(
+                relations_pb2.Relation(), "nonexistent_oneof"
+            )
+        )
+        # Fallback formatting still succeeds if a nested message lacks an expected oneof.
+        bad_read = types.SimpleNamespace(
+            WhichOneof=lambda _name: (_ for _ in ()).throw(
+                ValueError("Protocol message has no oneof.")
+            )
+        )
+        self.assertEqual(
+            _cell_monitoring._format_read_relation(bad_read), "read()"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
