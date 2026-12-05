@@ -35,15 +35,17 @@ def ipython_shell(connect_session):
         TerminalInteractiveShell.clear_instance()
 
 
-# Runtime 4.0 manages its Python environment with Pixi instead of pip, and
-# server-side DataprocCommandRunner support for Pixi is not rolled out yet.
-# Non-strict so CI stays green once the server-side fix lands.
+# Runtime 4.0 invokes InstallPackages (Pixi), but deployed runtime 4.0 images
+# still have server-side Pixi environment issues (preinstalled dependency solve
+# failures and packages not propagating to executor UDFs). Non-strict so CI
+# stays green while exercising the InstallPackages path and turns XPASS once
+# the runtime 4.0 image fixes roll out.
 _xfail_on_runtime_4 = pytest.mark.xfail(
     os.getenv("MANAGED_SPARK_CONNECT_TEST_RUNTIME_VERSION", "").startswith(
         "4."
     ),
-    reason="PyPI package installation in Spark Connect sessions is not"
-    " available yet on runtime 4.0",
+    reason="Runtime 4.0 images still have server-side Pixi environment issues"
+    " for %dpip package installation",
     strict=False,
 )
 
@@ -79,6 +81,6 @@ def test_dpip_install_failure(ipython_shell):
     """Test error message on remote PyPI installation failure."""
     with pytest.raises(
         RuntimeError,
-        match="No matching distribution found",
+        match=r"No matching distribution found|not found in the package registry",
     ):
         ipython_shell.run_line_magic("dpip", "install dp-non-existent-package")

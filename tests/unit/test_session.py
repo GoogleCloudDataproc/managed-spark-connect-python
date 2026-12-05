@@ -360,6 +360,113 @@ class ManagedSparkSessionBuilderTests(unittest.TestCase):
         finally:
             self.stopSession(mock_session_controller_client_instance, session)
 
+    @mock.patch("google.cloud.dataproc_v1.SessionControllerClient")
+    def test_pypi_add_artifacts_wraps_runtime_3_and_4_install_failures(
+        self,
+        mock_session_controller_client,
+    ):
+        import pyarrow as pa
+        from pyspark.errors.exceptions.connect import (
+            SparkConnectGrpcException,
+            UnknownException,
+        )
+
+        def _arrow_response(lines):
+            schema = pa.schema([pa.field("output", pa.string())])
+            table = pa.Table.from_arrays([lines], schema=schema)
+            sink = pa.BufferOutputStream()
+            with pa.ipc.RecordBatchStreamWriter(sink, table.schema) as writer:
+                writer.write_table(table)
+            props = mock.Mock()
+            props.sql_command_result.local_relation.data = sink.getvalue()
+            return (
+                None,
+                {"sql_command_result": props.sql_command_result},
+                None,
+            )
+
+        session = None
+        mock_session_controller_client_instance = (
+            mock_session_controller_client.return_value
+        )
+        try:
+            mock_operation = mock.Mock()
+            session_response = Session()
+            session_response.runtime_info.endpoints = {
+                "Spark Connect Server": "sc://spark-connect-server.example.com:443"
+            }
+            session_response.uuid = "c002e4ef-fe5e-41a8-a157-160aa73e4f7f"
+            mock_operation.result.side_effect = [session_response]
+            mock_session_controller_client_instance.create_session.return_value = (
+                mock_operation
+            )
+            session = ManagedSparkSession.builder.getOrCreate()
+
+            # Runtime 4.0 server-thrown install failure is wrapped in ManagedSparkConnectException.
+            client_40 = mock.Mock()
+            client_40.execute_command.side_effect = UnknownException(
+                "Package installation failed with exit code 1:\n"
+                "Error: Because dp-non-existent-package was not found in "
+                "the package registry",
+                reason="java.lang.RuntimeException",
+            )
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_40,
+            ):
+                with self.assertRaisesRegex(
+                    ManagedSparkConnectException,
+                    "Failed to install PyPI packages: "
+                    "Package installation failed with exit code 1:",
+                ):
+                    session.addArtifacts("dp-non-existent-package", pypi=True)
+
+            # Runtime 3.0 fallback + Arrow-row install failure is wrapped in ManagedSparkConnectException.
+            client_30 = mock.Mock()
+            client_30.execute_command.side_effect = [
+                _arrow_response(
+                    [
+                        "Command InstallPackages is not supported. "
+                        "Available commands: PipInstallPackages"
+                    ]
+                ),
+                _arrow_response(
+                    [
+                        "ERROR: No matching distribution found for dp-non-existent-package",
+                        "Pip install failed with non-zero exit code: 1",
+                    ]
+                ),
+            ]
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_30,
+            ):
+                with self.assertRaisesRegex(
+                    ManagedSparkConnectException,
+                    r"(?s)Failed to install PyPI packages: .*Pip install failed with non-zero exit code: 1",
+                ):
+                    session.addArtifacts("dp-non-existent-package", pypi=True)
+
+            # Unrelated gRPC/transport SparkConnectGrpcException still propagates unwrapped.
+            client_err = mock.Mock()
+            grpc_err = SparkConnectGrpcException("UNAVAILABLE: connection lost")
+            client_err.execute_command.side_effect = grpc_err
+            with mock.patch.object(
+                ManagedSparkSession,
+                "client",
+                new_callable=mock.PropertyMock,
+                return_value=client_err,
+            ):
+                with self.assertRaises(SparkConnectGrpcException) as ctx:
+                    session.addArtifacts("spacy", pypi=True)
+                self.assertIs(ctx.exception, grpc_err)
+        finally:
+            self.stopSession(mock_session_controller_client_instance, session)
+
     @mock.patch("google.auth.default")
     @mock.patch("google.cloud.dataproc_v1.SessionControllerClient")
     @mock.patch("pyspark.sql.connect.client.SparkConnectClient.config")

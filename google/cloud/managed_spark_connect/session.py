@@ -2995,16 +2995,22 @@ class ManagedSparkSession(SparkSession):
             Add a file to be downloaded with this Spark job on every node.
             The ``path`` passed can only be a local file for now.
         pypi : bool
-            This option is only available with ManagedSparkSession. e.g. `spark.addArtifacts("spacy==3.8.4", "torch",  pypi=True)`
-            Installs PyPi package (with its dependencies) in the active Spark session on the driver and executors.
+            This option is only available with ManagedSparkSession, e.g.
+            ``spark.addArtifacts("spacy==3.8.4", "torch", pypi=True)``.
+            Installs PyPI packages (with their dependencies) in the active
+            Managed Spark session on the driver and executors.
 
         Notes
         -----
         This is an API dedicated to Spark Connect client only. With regular Spark Session, it throws
         an exception.
-        Regarding pypi: Popular packages are already pre-installed in s8s runtime.
-        https://cloud.google.com/dataproc-serverless/docs/concepts/versions/spark-runtime-2.3#python_libraries
-        If there are conflicts/package doesn't exist, it throws an exception.
+        Regarding ``pypi``: Popular packages are already pre-installed in the
+        Managed Spark runtime
+        (https://docs.cloud.google.com/managed-spark/docs/concepts/versions/spark-runtime-3.0#python_libraries
+        and
+        https://docs.cloud.google.com/managed-spark/docs/concepts/versions/spark-runtime-4.0#python-libraries).
+        If there are conflicts or a package does not exist, it raises
+        ``ManagedSparkConnectException``.
         """
         if sum([pypi, file, pyfile, archive]) > 1:
             raise ValueError(
