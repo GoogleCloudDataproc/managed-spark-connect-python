@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.1] (2026-12-07)
+
+
+### Bug Fixes
+
+* Authenticate local proxy connections via HTTP CONNECT with per-session `Proxy-Authorization`
+* Ensure DataprocSparkConnectException displays error messages in all Jupyter environments ([#138](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/138)) ([c89c5b8](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/c89c5b8498e332709f39043d18a57279e1683976))
+
 ## [0.9.0](https://github.com/GoogleCloudDataproc/dataproc-spark-connect-python/compare/v0.8.3...v0.9.0) (2025-07-31)
 
 

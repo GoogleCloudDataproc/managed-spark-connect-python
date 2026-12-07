@@ -87,21 +87,35 @@ class ProxiedChannel(grpc.Channel):
         self._is_active_callback = is_active_callback
         self._proxy = proxy.DataprocSessionProxy(0, target_host)
         self._proxy.start()
-        self._proxied_connect_url = f"sc://localhost:{self._proxy.port}"
-        self._wrapped = ChannelBuilder(self._proxied_connect_url).toChannel()
+        try:
+            self._proxied_connect_url = f"sc://127.0.0.1:{self._proxy.port}"
+            builder = ChannelBuilder(
+                self._proxied_connect_url,
+                channelOptions=self._proxy.grpc_channel_options(),
+            )
+            # Clear any ambient SPARK_CONNECT_AUTHENTICATE_TOKEN when supported
+            # by ChannelBuilder so the local loopback connection stays h2c.
+            if hasattr(builder, "set"):
+                builder.set(ChannelBuilder.PARAM_TOKEN, None)
+            self._wrapped = builder.toChannel()
+        except BaseException:
+            self._proxy.stop()
+            raise
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
-        ret = self._wrapped.__exit__(*args)
-        self._proxy.stop()
-        return ret
+        try:
+            return self._wrapped.__exit__(*args)
+        finally:
+            self._proxy.stop()
 
     def close(self):
-        ret = self._wrapped.close()
-        self._proxy.stop()
-        return ret
+        try:
+            return self._wrapped.close()
+        finally:
+            self._proxy.stop()
 
     def _wrap_method(self, wrapped_method):
         if self._is_active_callback is None:
