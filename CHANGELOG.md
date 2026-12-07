@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1] (2026-12-07)
+
+
+### Bug Fixes
+
+* Authenticate local proxy connections via HTTP CONNECT with per-session `Proxy-Authorization`
+
 ## [1.1.0](https://github.com/GoogleCloudDataproc/dataproc-spark-connect-python/compare/v1.0.2...v1.1.0) (2026-04-06)
 
 
