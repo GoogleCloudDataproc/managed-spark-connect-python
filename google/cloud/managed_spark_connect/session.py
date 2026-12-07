@@ -2573,7 +2573,7 @@ class ManagedSparkSession(SparkSession):
                 monitored = (
                     not is_lazy_sql
                     and bridge is not None
-                    and bridge.begin_operation(operation_id)
+                    and bridge.begin_operation(operation_id, request=req)
                 )
                 if not monitored and not is_lazy_sql:
                     self._display_operation_link(operation_id)
@@ -2863,7 +2863,7 @@ class ManagedSparkSession(SparkSession):
         """Starts monitoring lazily on first iteration so unconsumed generators never leak."""
         operation_id = req.operation_id
         is_lazy_sql = self._sql_lazy_transformation(req)
-        if is_lazy_sql or not bridge.begin_operation(operation_id):
+        if is_lazy_sql or not bridge.begin_operation(operation_id, request=req):
             if not is_lazy_sql:
                 self._display_operation_link(operation_id)
             yield from inner(req, *args, **kwargs)
