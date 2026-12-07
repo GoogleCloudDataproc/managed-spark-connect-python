@@ -102,6 +102,7 @@ from google.cloud.managed_spark_connect.instrumentation._core import (
 )
 from google.cloud.managed_spark_connect.pypi_artifacts import (
     install_pypi_packages,
+    pypi_install_command,
 )
 from google.cloud.dataproc_v1 import (
     CreateSessionRequest,
@@ -1321,15 +1322,35 @@ class ManagedSparkSession(SparkSession):
             )
 
         def _create_spark_connect_session_from_s8s(
-            self, session_response, session_name
+            self,
+            session_response,
+            session_name,
+            runtime_version: Optional[str] = None,
         ) -> "ManagedSparkSession":
             recorder = self._recorder
             recorder.trace_id = session_response.uuid
             self._last_session_response = session_response
+            response_version = getattr(
+                getattr(session_response, "runtime_config", None), "version", ""
+            )
+            effective_runtime_version = (
+                response_version
+                if isinstance(response_version, str) and response_version
+                else runtime_version
+            )
             with recorder.span("session.connect"):
-                return self.__connect(session_response, session_name)
+                return self.__connect(
+                    session_response,
+                    session_name,
+                    runtime_version=effective_runtime_version,
+                )
 
-        def __connect(self, session_response, session_name):
+        def __connect(
+            self,
+            session_response,
+            session_name,
+            runtime_version: Optional[str] = None,
+        ):
             os.environ["SPARK_CONNECT_MODE_ENABLED"] = "1"
             ManagedSparkSession._active_s8s_session_uuid = session_response.uuid
             ManagedSparkSession._project_id = self._project_id
@@ -1359,6 +1380,7 @@ class ManagedSparkSession(SparkSession):
                 show_operation_links=self._show_operation_links,
                 show_progress_bar=self._show_progress_bar,
                 progress_bar_leave=self._progress_bar_leave,
+                runtime_version=runtime_version,
             )
 
             # Register handler for Cell Execution Progress bar
@@ -1641,7 +1663,9 @@ class ManagedSparkSession(SparkSession):
                     f"Managed Spark Session created: {session_id} in {int(time.time() - s8s_creation_start_time)} seconds"
                 )
                 session = self._create_spark_connect_session_from_s8s(
-                    session_response, session_config.name
+                    session_response,
+                    session_config.name,
+                    runtime_version=session_config.runtime_config.version,
                 )
                 try:
                     spark_version = self._check_new_session(
@@ -1653,6 +1677,8 @@ class ManagedSparkSession(SparkSession):
                 except BaseException:
                     session._abandon(terminate=not self._custom_session_id)
                     raise
+                if spark_version:
+                    session._spark_version = spark_version
                 if (
                     os.getenv(
                         "MANAGED_SPARK_CONNECT_SESSION_TERMINATE_AT_EXIT",
@@ -2489,6 +2515,7 @@ class ManagedSparkSession(SparkSession):
         show_operation_links: Optional[bool] = None,
         show_progress_bar: Optional[bool] = None,
         progress_bar_leave: Optional[bool] = None,
+        runtime_version: Optional[str] = None,
     ):
         """
         Creates a new ManagedSparkSession for the Spark Connect interface.
@@ -2508,6 +2535,9 @@ class ManagedSparkSession(SparkSession):
         show_operation_links, show_progress_bar, progress_bar_leave : bool, optional
             As the builder's ``showOperationLinks``, ``showProgressBar`` and
             ``progressBarLeave``; ``None`` falls back to the environment.
+        runtime_version : str, optional
+            Managed Spark runtime version of the connected session (for example,
+            ``"3.0"`` or ``"4.0"``), when known from the control plane.
         """
 
         os.environ["SPARK_CONNECT_MODE_ENABLED"] = "1"
@@ -2518,6 +2548,8 @@ class ManagedSparkSession(SparkSession):
         self._show_operation_links: Optional[bool] = show_operation_links
         self._show_progress_bar: Optional[bool] = show_progress_bar
         self._progress_bar_leave: Optional[bool] = progress_bar_leave
+        self._runtime_version: Optional[str] = runtime_version or None
+        self._spark_version: Optional[str] = None
         weak_self = weakref.ref(self)
         self._cell_monitor_bridge = _cell_monitoring.SessionCellMonitorBridge(
             self.client,
@@ -2967,6 +2999,14 @@ class ManagedSparkSession(SparkSession):
                     f"Exception while removing active session in file {file_path}, {e}"
                 )
 
+    def _pypi_install_command(self) -> str:
+        """Return the DataprocCommandRunner command for this session's runtime."""
+        if _runtimes.major_minor(self._runtime_version or "") is not None:
+            return pypi_install_command(self._runtime_version)
+        if not self._spark_version:
+            self._spark_version = _server_spark_version(self)
+        return pypi_install_command(spark_version=self._spark_version)
+
     def addArtifacts(
         self,
         *artifact: str,
@@ -2995,16 +3035,22 @@ class ManagedSparkSession(SparkSession):
             Add a file to be downloaded with this Spark job on every node.
             The ``path`` passed can only be a local file for now.
         pypi : bool
-            This option is only available with ManagedSparkSession. e.g. `spark.addArtifacts("spacy==3.8.4", "torch",  pypi=True)`
-            Installs PyPi package (with its dependencies) in the active Spark session on the driver and executors.
+            This option is only available with ManagedSparkSession, e.g.
+            ``spark.addArtifacts("spacy==3.8.4", "torch", pypi=True)``.
+            Installs PyPI packages (with their dependencies) in the active
+            Managed Spark session on the driver and executors.
 
         Notes
         -----
         This is an API dedicated to Spark Connect client only. With regular Spark Session, it throws
         an exception.
-        Regarding pypi: Popular packages are already pre-installed in s8s runtime.
-        https://cloud.google.com/dataproc-serverless/docs/concepts/versions/spark-runtime-2.3#python_libraries
-        If there are conflicts/package doesn't exist, it throws an exception.
+        Regarding ``pypi``: Popular packages are already pre-installed in the
+        Managed Spark runtime
+        (https://docs.cloud.google.com/managed-spark/docs/concepts/versions/spark-runtime-3.0#python_libraries
+        and
+        https://docs.cloud.google.com/managed-spark/docs/concepts/versions/spark-runtime-4.0#python-libraries).
+        If there are conflicts or a package does not exist, it raises
+        ``ManagedSparkConnectException``.
         """
         if sum([pypi, file, pyfile, archive]) > 1:
             raise ValueError(
@@ -3025,7 +3071,10 @@ class ManagedSparkSession(SparkSession):
             )
             try:
                 output = install_pypi_packages(
-                    self.client, artifact, validate=True
+                    self.client,
+                    artifact,
+                    validate=True,
+                    command=self._pypi_install_command(),
                 )
             except RuntimeError as e:
                 raise ManagedSparkConnectException(
