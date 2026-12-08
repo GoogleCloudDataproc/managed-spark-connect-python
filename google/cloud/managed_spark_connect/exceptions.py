@@ -49,6 +49,27 @@ class SessionNotActiveError(ManagedSparkConnectException, RuntimeError):
         return (type(self), (self.detail,))
 
 
+class SessionAuthError(ManagedSparkConnectException, RuntimeError):
+    """Authentication or authorization failed when connecting to the session.
+
+    Raised by ``getOrCreate()`` (and PyPI artifact version probes) when the
+    Spark Connect proxy receives an upstream authentication or authorization
+    error (for example, an HTTP 401/403 response carrying a sign-in or consent
+    URL). The live Dataproc session is preserved so the caller can complete
+    sign-in and retry ``getOrCreate()`` without creating a new session.
+
+    Mid-session queries (such as ``spark.sql(...)``) raise PySpark's
+    ``SparkConnectGrpcException`` with the same error message and also recover
+    immediately on the same channel once sign-in completes.
+    """
+
+    def __init__(self, message):
+        super().__init__(message)
+
+    def __reduce__(self):
+        return (type(self), (self.message,))
+
+
 class PySparkNotInstalledError(ManagedSparkConnectException, ImportError):
     """Raised on import when pyspark is missing or incomplete.
 

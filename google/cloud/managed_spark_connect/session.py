@@ -31,6 +31,7 @@ import time
 import uuid
 import weakref
 import tqdm
+import grpc
 from packaging import version
 from types import MethodType
 from typing import (
@@ -84,6 +85,7 @@ from google.cloud.managed_spark_connect.client.reattach_patch import (
 )
 from google.cloud.managed_spark_connect.exceptions import (
     ManagedSparkConnectException,
+    SessionAuthError,
     SessionNotActiveError,
 )
 from google.cloud.managed_spark_connect.instrumentation import (
@@ -311,6 +313,42 @@ _SPARK_VERSION_TIMEOUT_SECONDS = 10.0
 _NEW_SESSION_CHECK_TIMEOUT_SECONDS = 60.0
 
 
+def _extract_session_auth_error(
+    exc: BaseException,
+) -> Optional[SessionAuthError]:
+    """Return SessionAuthError if ``exc`` or its chain is a gRPC auth error."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, SessionAuthError):
+            return cur
+        code = None
+        code_fn = getattr(cur, "code", None)
+        if callable(code_fn):
+            try:
+                code = code_fn()
+            except Exception:
+                code = None
+        if code is None:
+            code = getattr(cur, "_grpc_status_code", None)
+        if code in (
+            grpc.StatusCode.UNAUTHENTICATED,
+            grpc.StatusCode.PERMISSION_DENIED,
+        ):
+            details_fn = getattr(cur, "details", None)
+            detail = None
+            if callable(details_fn):
+                try:
+                    detail = details_fn()
+                except Exception:
+                    detail = None
+            message = detail or str(exc) or str(cur)
+            return SessionAuthError(message)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return None
+
+
 def _server_spark_version(
     session, timeout: Optional[float] = None
 ) -> Optional[str]:
@@ -319,7 +357,9 @@ def _server_spark_version(
     SparkSession.version on a Spark Connect session asks the server, so this
     costs one RPC; it runs on a daemon thread so a slow or failing server
     delays the caller by at most ``timeout`` seconds (by default
-    _SPARK_VERSION_TIMEOUT_SECONDS). Never raises.
+    _SPARK_VERSION_TIMEOUT_SECONDS). Raises :class:`SessionAuthError` when the
+    RPC fails with gRPC ``UNAUTHENTICATED`` or ``PERMISSION_DENIED``; other
+    errors return ``None``.
     """
     if timeout is None:
         timeout = _SPARK_VERSION_TIMEOUT_SECONDS
@@ -330,8 +370,12 @@ def _server_spark_version(
     def fetch():
         try:
             result["version"] = session.version
-        except Exception:
-            logger.debug("Could not get the Spark version", exc_info=True)
+        except Exception as exc:
+            auth_err = _extract_session_auth_error(exc)
+            if auth_err is not None:
+                result["auth_error"] = auth_err
+            else:
+                logger.debug("Could not get the Spark version", exc_info=True)
 
     ctx = contextvars.copy_context()
     try:
@@ -346,6 +390,8 @@ def _server_spark_version(
                 span.set(timed_out=True)
     except Exception:
         return None
+    if "auth_error" in result:
+        raise result["auth_error"]
     version = result.get("version")
     return version if isinstance(version, str) and version else None
 
@@ -1671,6 +1717,10 @@ class ManagedSparkSession(SparkSession):
                     spark_version = self._check_new_session(
                         session, session_config.name
                     )
+                except SessionAuthError:
+                    session._auth_pending = True
+                    self._register_atexit_terminate(session, session_id)
+                    raise
                 except SessionNotActiveError:
                     session._abandon()
                     raise
@@ -1679,27 +1729,41 @@ class ManagedSparkSession(SparkSession):
                     raise
                 if spark_version:
                     session._spark_version = spark_version
-                if (
-                    os.getenv(
-                        "MANAGED_SPARK_CONNECT_SESSION_TERMINATE_AT_EXIT",
-                        "false",
-                    )
-                    == "true"
-                ):
-                    atexit.register(
-                        lambda: terminate_s8s_session(
-                            self._project_id,
-                            self._region,
-                            session_id,
-                            self._client_options,
-                        )
-                    )
+                self._register_atexit_terminate(session, session_id)
                 # After the check, which fetched the server's Spark version
                 # (and warmed the channel) for the message.
                 self._print_session_created_message(
                     _versions_text(spark_version)
                 )
                 return session
+
+        def _register_atexit_terminate(
+            self, session: "ManagedSparkSession", session_id: str
+        ) -> None:
+            """Register atexit termination at most once per session."""
+            if getattr(session, "_atexit_terminate_hook", None) is not None:
+                return
+            if (
+                os.getenv(
+                    "MANAGED_SPARK_CONNECT_SESSION_TERMINATE_AT_EXIT",
+                    "false",
+                )
+                == "true"
+            ):
+                project_id = self._project_id
+                region = self._region
+                client_options = self._client_options
+
+                def _terminate_at_exit() -> None:
+                    terminate_s8s_session(
+                        project_id,
+                        region,
+                        session_id,
+                        client_options,
+                    )
+
+                atexit.register(_terminate_at_exit)
+                session._atexit_terminate_hook = _terminate_at_exit
 
         def _check_new_session(
             self, session: "ManagedSparkSession", session_name: str
@@ -1845,15 +1909,82 @@ class ManagedSparkSession(SparkSession):
             """Spark version for the session messages, e.g. "(Spark 4.0.2)".
 
             The Spark version needs an RPC to the Spark Connect server, so it is
-            fetched only when the messages are shown. Never raises.
+            fetched only when the messages are shown. Re-raises
+            :class:`SessionAuthError` so auth challenges are not swallowed;
+            other errors return ``""``.
             """
             spark_version = None
             try:
                 if environment.is_interactive():
                     spark_version = _server_spark_version(session)
+            except SessionAuthError:
+                raise
             except Exception:
                 spark_version = None
             return _versions_text(spark_version)
+
+        def _print_existing_session_message(
+            self, s8s_session_id: str, versions: str = ""
+        ) -> None:
+            """Display the message and link for an attached existing session."""
+            links = _session_links(
+                self._region,
+                self._project_id,
+                s8s_session_id,
+                html=False,
+            )
+            subject = (
+                f"Using existing Managed Spark Session {s8s_session_id} "
+                f"{versions}"
+            ).rstrip()
+            status = f"{subject}; configuration changes may not be applied"
+            self._output_element_or_message(
+                f"{status}: {links.url}",
+                _status_line_html(
+                    html_lib.escape(status),
+                    links=_session_links(
+                        self._region,
+                        self._project_id,
+                        s8s_session_id,
+                    ),
+                ),
+            )
+            self._display_view_session_details_button(s8s_session_id)
+
+        def _verify_auth_pending_session(
+            self,
+            session: "ManagedSparkSession",
+            session_name: str,
+            s8s_session_id: str,
+        ) -> Optional["ManagedSparkSession"]:
+            """Verify an auth-pending session before returning it.
+
+            Re-raises :class:`SessionAuthError` while sign-in is still
+            required, or abandons the session and returns ``None`` if Dataproc
+            reports it gone.
+            """
+            try:
+                spark_version = self._check_new_session(session, session_name)
+            except SessionAuthError:
+                raise
+            except SessionNotActiveError:
+                session._abandon()
+                return None
+            is_existing = getattr(session, "_auth_pending_existing", False)
+            session._auth_pending = False
+            session._auth_pending_existing = False
+            if spark_version:
+                session._spark_version = spark_version
+            if is_existing:
+                self._print_existing_session_message(
+                    s8s_session_id, _versions_text(spark_version)
+                )
+            else:
+                self._register_atexit_terminate(session, s8s_session_id)
+                self._print_session_created_message(
+                    _versions_text(spark_version)
+                )
+            return session
 
         def _output_element_or_message(self, plain_message, html_element):
             """
@@ -1924,6 +2055,26 @@ class ManagedSparkSession(SparkSession):
                                         "Could not check Managed Spark Session"
                                         f" {s8s_session_id}: {exc}"
                                     ) from exc
+                                if getattr(in_process, "_auth_pending", False):
+                                    _reuse_check_errors.failure(
+                                        "Error checking Managed Spark Session"
+                                        " %s; verifying auth-pending"
+                                        " session: %s",
+                                        s8s_session_id,
+                                        exc,
+                                    )
+                                    verified = (
+                                        self._verify_auth_pending_session(
+                                            in_process,
+                                            session_name,
+                                            s8s_session_id,
+                                        )
+                                    )
+                                    reuse_span.set(
+                                        found=verified is not None,
+                                        checked=False,
+                                    )
+                                    return verified
                                 _reuse_check_errors.failure(
                                     "Error checking Managed Spark Session %s;"
                                     " reusing it unchecked: %s",
@@ -1951,35 +2102,23 @@ class ManagedSparkSession(SparkSession):
                         session = self._create_spark_connect_session_from_s8s(
                             session_response, session_name
                         )
-                        links = _session_links(
-                            self._region,
-                            self._project_id,
-                            s8s_session_id,
-                            html=False,
-                        )
-                        versions = self._session_versions(session)
-                        subject = (
-                            f"Using existing Managed Spark Session {s8s_session_id} "
-                            f"{versions}"
-                        ).rstrip()
-                        status = f"{subject}; configuration changes may not be applied"
-                        self._output_element_or_message(
-                            f"{status}: {links.url}",
-                            _status_line_html(
-                                html_lib.escape(status),
-                                links=_session_links(
-                                    self._region,
-                                    self._project_id,
-                                    s8s_session_id,
-                                ),
-                            ),
-                        )
-                        self._display_view_session_details_button(
-                            s8s_session_id
+                        try:
+                            versions = self._session_versions(session)
+                        except SessionAuthError:
+                            session._auth_pending = True
+                            session._auth_pending_existing = True
+                            raise
+                        self._print_existing_session_message(
+                            s8s_session_id, versions
                         )
                     else:
+                        if getattr(session, "_auth_pending", False):
+                            return self._verify_auth_pending_session(
+                                session, session_name, s8s_session_id
+                            )
                         logger.debug(
-                            "Reusing active in-process Managed Spark Session: %s",
+                            "Reusing active in-process Managed Spark"
+                            " Session: %s",
                             s8s_session_id,
                         )
                     return session
@@ -1994,7 +2133,10 @@ class ManagedSparkSession(SparkSession):
                             plain_message,
                             _status_line_html(html_lib.escape(plain_message)),
                         )
-                        session.stop()
+                        if getattr(session, "_auth_pending", False):
+                            session._abandon()
+                        else:
+                            session.stop()
 
                     return None
 
@@ -2550,6 +2692,9 @@ class ManagedSparkSession(SparkSession):
         self._progress_bar_leave: Optional[bool] = progress_bar_leave
         self._runtime_version: Optional[str] = runtime_version or None
         self._spark_version: Optional[str] = None
+        self._auth_pending: bool = False
+        self._auth_pending_existing: bool = False
+        self._atexit_terminate_hook: Optional[Callable[[], None]] = None
         weak_self = weakref.ref(self)
         self._cell_monitor_bridge = _cell_monitoring.SessionCellMonitorBridge(
             self.client,
@@ -3076,6 +3221,8 @@ class ManagedSparkSession(SparkSession):
                     validate=True,
                     command=self._pypi_install_command(),
                 )
+            except ManagedSparkConnectException:
+                raise
             except RuntimeError as e:
                 raise ManagedSparkConnectException(
                     f"Failed to install PyPI packages: {e}"
@@ -3199,6 +3346,9 @@ class ManagedSparkSession(SparkSession):
             hook = getattr(client, hook_name, None)
             if hook is not None:
                 atexit.unregister(hook)
+        terminate_hook = self.__dict__.pop("_atexit_terminate_hook", None)
+        if terminate_hook is not None:
+            atexit.unregister(terminate_hook)
         if self.instrumentation is not None:
             uninstall_client_wrappers(client)
         uninstall_client_hooks(client)
