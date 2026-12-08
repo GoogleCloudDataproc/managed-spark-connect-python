@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.4.1](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.4.0...v2.4.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **auth:** invalidate cached ADC credentials and clients on file change or auth error ([#248](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/248)) ([0dd0726](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/0dd0726b421de41345e4eec7e9bb0bff05cfdb1f))
+* **cell_monitoring:** forward ExecutePlanRequest to begin_operation ([#251](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/251)) ([ee5353a](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/ee5353a78f01ac0b4718600d9d3b25271e76c3de))
+* **grpc:** silence fork noise after early grpc import and remaining forks ([#249](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/249)) ([a446c74](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/a446c74ed4064b53a8d3e4ac054e43ede6848502))
+* **proxy:** authenticate local proxy connections via HTTP CONNECT ([#253](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/253)) ([5cfa0c2](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/5cfa0c203476afda07907dcf08efbf412f501fd6))
+* **pypi:** dispatch InstallPackages on runtime 4.0 based on session version ([#257](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/257)) ([64be54f](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/64be54f8ef515cbdc04be98d3aa6f8d17d8ba223))
+
 ## [2.4.0](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.3.1...v2.4.0) (2026-12-02)
 
 
