@@ -32,6 +32,7 @@ from google import auth as googleauth
 from google.auth.transport import requests as googleauthrequests
 
 from google.cloud.managed_spark_connect import environment
+from google.cloud.managed_spark_connect.client import _h2_error
 from google.cloud.managed_spark_connect.instrumentation import NOOP_RECORDER
 
 logger = logging.getLogger(__name__)
@@ -221,8 +222,15 @@ def _expiry_wall_ns(creds):
     return seconds * 10**9 + expiry.microsecond * 1000
 
 
-def get_refreshed_credentials(recorder=NOOP_RECORDER, scopes=None):
+def get_refreshed_credentials(
+    recorder=NOOP_RECORDER, scopes=None, *, stale_token=None
+):
     """Obtain and refresh Application Default Credentials for bearer-token auth.
+
+    When ``stale_token`` is given, also force a refresh if the cached
+    credentials still hold that exact token (for example, after an HTTP 401),
+    so concurrent callers racing on the same stale token perform only one
+    refresh under ``_AUTH_LOCK``.
 
     With instrumentation on, an ``auth.token_refreshed`` event (attrs
     ``expiry_wall_ns`` of the new token and ``had_token``, whether a token
@@ -233,7 +241,9 @@ def get_refreshed_credentials(recorder=NOOP_RECORDER, scopes=None):
     with recorder.span("auth.refresh"):
         refreshed_attrs = None
         with _AUTH_LOCK:
-            if not (creds.valid and creds.token):
+            if not (creds.valid and creds.token) or (
+                stale_token is not None and creds.token == stale_token
+            ):
                 had_token = bool(creds.token)
                 try:
                     creds.refresh(googleauthrequests.Request())
@@ -309,10 +319,84 @@ class SendTimeout(Exception):
     """Sending one frame timed out on every retry."""
 
 
+class _WebSocketHttpError(Exception):
+    """Upstream WebSocket handshake rejected with a plain-text HTTP body."""
+
+    def __init__(self, status_code: int, message: str):
+        self.status_code = status_code
+        self.message = message
+        super().__init__(f"HTTP {status_code}: {message}")
+
+
+_WS_ERROR_BODY_MAX_BYTES = 16384
+_UNSAFE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
 def _http_status_of(exc):
     """The HTTP status of a failed websocket handshake, if the error has one."""
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return status if isinstance(status, int) else None
+
+
+def _extract_ws_error_body(exc):
+    """Extract and sanitize a plain-text body from a rejected WS handshake.
+
+    Accepts ``text/plain`` (or an omitted ``Content-Type`` header) and rejects
+    markup-prefixed or empty bodies so callers fall back to HTTP 502.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    headers = getattr(response, "headers", None)
+    if headers is not None and callable(getattr(headers, "get", None)):
+        try:
+            content_type = headers.get("content-type")
+        except Exception:
+            content_type = None
+        if isinstance(content_type, str):
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type and media_type != "text/plain":
+                return None
+    body = getattr(response, "body", None)
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        raw = bytes(body[:_WS_ERROR_BODY_MAX_BYTES])
+        text = raw.decode("utf-8", errors="replace")
+    elif isinstance(body, str):
+        text = body[:_WS_ERROR_BODY_MAX_BYTES]
+    else:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _UNSAFE_CONTROL_RE.sub("", text).strip().lstrip("\ufeff").strip()
+    if not text or text.startswith("<"):
+        return None
+    return text
+
+
+def _open_websocket(hostname, path, token, recorder):
+    with recorder.span("ws.handshake"):
+        return websocketclient.connect(
+            f"wss://{hostname}/{path}",
+            additional_headers={"Authorization": f"Bearer {token}"},
+            open_timeout=30,
+            # Don't wait the default 10 s for a Close handshake from a
+            # backend that has already broken or reset.
+            close_timeout=3,
+            compression=None,
+            max_size=MAX_WS_MESSAGE_SIZE,
+            # Unbounded in websockets so a slow gRPC consumer does not
+            # pause the WS reader thread and starve keepalive PONGs;
+            # memory remains bounded by HTTP/2 flow-control windows.
+            # Trade-off: more of a result can sit between the server
+            # and pyspark, and the server may already have trimmed it
+            # from its reattach buffer if the stream then breaks
+            # (see client/reattach_patch.py).
+            max_queue=None,
+            # A PONG queues behind the data frames the server is
+            # already sending, so it can arrive late on a saturated
+            # link. A dead peer is still detected within
+            # ping_interval (20 s) + ping_timeout.
+            ping_timeout=60,
+        )
 
 
 def _shutdown_and_close(*socks):
@@ -341,6 +425,35 @@ def _short_message(exc):
     return message
 
 
+def _try_refresh_after_401(sent_token, recorder):
+    """Refresh credentials once after a 401; return new creds or ``None``.
+
+    Never raises: refresh errors are logged at DEBUG so the caller preserves
+    the original upstream 401 error. If the refreshed token matches
+    ``sent_token``, the cached entry is evicted and ``None`` is returned.
+    """
+    try:
+        refreshed_creds = get_refreshed_credentials(
+            recorder=recorder, stale_token=sent_token
+        )
+    except Exception:
+        logger.debug(
+            "Credential refresh after WebSocket 401 failed",
+            exc_info=True,
+        )
+        return None
+    refreshed_token = getattr(refreshed_creds, "token", None)
+    if (
+        isinstance(refreshed_token, str)
+        and refreshed_token
+        and refreshed_token != sent_token
+    ):
+        return refreshed_creds
+    if refreshed_creds is not None:
+        _evict_credentials(refreshed_creds)
+    return None
+
+
 def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
     """Create a socket-like connection to the given hostname using websocket.
 
@@ -359,35 +472,28 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
     path = "tcp-over-websocket-bridge/35218cb7-1201-4940-89e8-48d8f03fed96"
     with recorder.span("proxy.ws_connect", conn=conn_number, host=hostname):
         creds = None
+        error_body = None
+        error_exc = None
         try:
             creds = get_refreshed_credentials(recorder=recorder)
-
-            with recorder.span("ws.handshake"):
-                return websocketclient.connect(
-                    f"wss://{hostname}/{path}",
-                    additional_headers={
-                        "Authorization": f"Bearer {creds.token}"
-                    },
-                    open_timeout=30,
-                    # Don't wait the default 10 s for a Close handshake from a
-                    # backend that has already broken or reset.
-                    close_timeout=3,
-                    compression=None,
-                    max_size=MAX_WS_MESSAGE_SIZE,
-                    # Unbounded in websockets so a slow gRPC consumer does not
-                    # pause the WS reader thread and starve keepalive PONGs;
-                    # memory remains bounded by HTTP/2 flow-control windows.
-                    # Trade-off: more of a result can sit between the server
-                    # and pyspark, and the server may already have trimmed it
-                    # from its reattach buffer if the stream then breaks
-                    # (see client/reattach_patch.py).
-                    max_queue=None,
-                    # A PONG queues behind the data frames the server is
-                    # already sending, so it can arrive late on a saturated
-                    # link. A dead peer is still detected within
-                    # ping_interval (20 s) + ping_timeout.
-                    ping_timeout=60,
-                )
+            sent_token = getattr(creds, "token", None)
+            try:
+                return _open_websocket(hostname, path, sent_token, recorder)
+            except Exception as exc:
+                # Only surfaced 401s fast-fail with UNAUTHENTICATED (no gRPC
+                # retry), so refresh once inline; bodyless/HTML 401s evict
+                # cached creds and return HTTP 502 so gRPC retries on its own.
+                if _http_status_of(exc) != 401 or creds is None:
+                    raise
+                error_body = _extract_ws_error_body(exc)
+                error_exc = exc
+                if error_body is None:
+                    raise
+                refreshed = _try_refresh_after_401(sent_token, recorder)
+                if refreshed is None:
+                    raise
+            creds = refreshed
+            return _open_websocket(hostname, path, refreshed.token, recorder)
         except Exception as exc:
             http_status = _http_status_of(exc)
             if http_status == 401 and creds is not None:
@@ -399,6 +505,14 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
                     error_type=type(exc).__name__,
                     http_status=http_status,
                 )
+            if http_status in _h2_error.WS_HTTP_TO_GRPC_STATUS:
+                body = (
+                    error_body
+                    if exc is error_exc
+                    else _extract_ws_error_body(exc)
+                )
+                if body is not None:
+                    raise _WebSocketHttpError(http_status, body) from exc
             raise
 
 
@@ -670,7 +784,7 @@ def _try_send_http_response(conn, payload):
 
 
 class _PrefixedSocket:
-    """Socket wrapper that yields buffered pipelined bytes before calling ``recv``."""
+    """Socket wrapper yielding buffered pipelined bytes before ``recv``."""
 
     def __init__(self, sock, prefix):
         self._sock = sock
@@ -937,6 +1051,19 @@ def forward_connection(
                     on_handshake_done()
             try:
                 ws_cm = connect_tcp_bridge(target_host, recorder, conn_number)
+            except _WebSocketHttpError as exc:
+                client_sock = (
+                    _PrefixedSocket(conn, leftover) if leftover else conn
+                )
+                if not _h2_error.try_send_grpc_http2_error(
+                    conn,
+                    exc.status_code,
+                    exc.message,
+                    client_sock=client_sock,
+                    http_200_response=_HTTP_200_RESPONSE,
+                ):
+                    _try_send_http_response(conn, _HTTP_502_RESPONSE)
+                raise
             except Exception:
                 _try_send_http_response(conn, _HTTP_502_RESPONSE)
                 raise
@@ -1151,6 +1278,13 @@ class ManagedSparkSessionProxy(object):
         except ProxyAuthError as exc:
             if not self._killed:
                 self._log_auth_rejection(conn_number, addr, exc)
+        except _WebSocketHttpError as exc:
+            if not self._killed:
+                logger.debug(
+                    "Proxy connection %s surfaced upstream HTTP %s error",
+                    conn_number,
+                    exc.status_code,
+                )
         except Exception:
             if not self._killed:
                 # gRPC reconnects quickly, so an outage (e.g. a backend 503)
