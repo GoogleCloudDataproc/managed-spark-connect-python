@@ -11,7 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Minimal HTTP/2 responder for surfacing upstream auth errors to gRPC."""
+"""Minimal HTTP/2 responder for surfacing upstream auth errors to gRPC.
+
+Why HTTP/2 instead of returning HTTP 401/403 on ``CONNECT``:
+    gRPC C-core's ``HttpConnectClientHandshaker`` discards the body and reason
+    phrase of any non-200 ``CONNECT`` response, maps it to ``UNAVAILABLE``
+    (which PySpark retries), and puts the subchannel into ``TRANSIENT_FAILURE``
+    exponential backoff. Completing a minimal HTTP/2 exchange to send a
+    synthetic gRPC ``Trailers-Only`` error response followed by
+    ``GOAWAY(NO_ERROR)`` preserves the upstream message and returns the channel
+    straight to ``IDLE`` so the next RPC after sign-in connects immediately.
+
+Why stdlib instead of adding ``h2``:
+    Avoids adding a new runtime dependency to ``install_requires`` solely to
+    emit a single un-Huffmanned, never-indexed literal header block on one error
+    path. Keeping the framing isolated here also lets this module be removed
+    cleanly once a direct gRPC channel replaces the local proxy.
+"""
 
 import base64
 import socket
