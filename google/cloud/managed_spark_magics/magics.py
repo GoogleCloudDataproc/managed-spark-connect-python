@@ -94,3 +94,18 @@ class ManagedSparkMagics(Magics):
             validate=False,
             command=session._pypi_install_command(),
         )
+
+
+def load_ipython_extension(ipython):
+    ipython.register_magics(ManagedSparkMagics)
+
+
+def unload_ipython_extension(ipython):
+    magics_mgr = getattr(ipython, "magics_manager", None)
+    magics = getattr(magics_mgr, "magics", None)
+    if isinstance(magics, dict):
+        line_magics = magics.get("line")
+        if isinstance(line_magics, dict):
+            owner = getattr(line_magics.get("dpip"), "__self__", None)
+            if isinstance(owner, ManagedSparkMagics):
+                del line_magics["dpip"]

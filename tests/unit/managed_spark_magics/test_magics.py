@@ -246,5 +246,60 @@ class ManagedSparkMagicsTest(unittest.TestCase):
             self.magics.dpip("install pandas")
 
 
+class DpipExtensionTest(unittest.TestCase):
+
+    _EXTENSIONS = (
+        "google.cloud.managed_spark_magics",
+        "google.cloud.managed_spark_magics.magics",
+    )
+
+    def _reset(self):
+        magics = self.ip.magics_manager.magics
+        magics.get("line", {}).pop("dpip", None)
+        for kind in ("line", "cell"):
+            magics.get(kind, {}).pop("sparksql", None)
+        for ext in self._EXTENSIONS:
+            self.ip.extension_manager.loaded.discard(ext)
+
+    def setUp(self):
+        self.ip = InteractiveShell.instance()
+        self._reset()
+
+    def tearDown(self):
+        self._reset()
+        InteractiveShell.clear_instance()
+
+    def test_standalone_load_and_unload_ext(self):
+        magics = self.ip.magics_manager.magics
+        self.ip.run_line_magic(
+            "load_ext", "google.cloud.managed_spark_magics.magics"
+        )
+        self.assertIn("dpip", magics["line"])
+        self.assertNotIn("sparksql", magics["line"])
+        self.assertNotIn("sparksql", magics["cell"])
+
+        self.ip.run_line_magic(
+            "unload_ext", "google.cloud.managed_spark_magics.magics"
+        )
+        self.assertNotIn("dpip", magics["line"])
+
+    def test_package_unload_keeps_separately_loaded_dpip(self):
+        magics = self.ip.magics_manager.magics
+        self.ip.run_line_magic(
+            "load_ext", "google.cloud.managed_spark_magics.magics"
+        )
+        self.ip.run_line_magic("load_ext", "google.cloud.managed_spark_magics")
+        self.ip.run_line_magic(
+            "unload_ext", "google.cloud.managed_spark_magics"
+        )
+        self.assertIn("dpip", magics["line"])
+        self.assertNotIn("sparksql", magics["cell"])
+
+        self.ip.run_line_magic(
+            "unload_ext", "google.cloud.managed_spark_magics.magics"
+        )
+        self.assertNotIn("dpip", magics["line"])
+
+
 if __name__ == "__main__":
     unittest.main()

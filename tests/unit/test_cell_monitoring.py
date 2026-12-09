@@ -936,6 +936,8 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
                     _cell_monitoring._CELL_MONITOR_EXTENSION: fake_ext,
                     "google.colabsqlviz": None,
                     "google.cloud.managed_spark_magics": None,
+                    "google.cloud.managed_spark_magics.magics": None,
+                    "google.cloud.managed_spark_magics.sparksql": None,
                 },
             ),
             mock.patch("IPython.get_ipython", return_value=ip),
@@ -1075,6 +1077,37 @@ class TestSessionAndExtrasIntegration(unittest.TestCase):
             client = mock.MagicMock()
             bridge = _cell_monitoring.SessionCellMonitorBridge(client)
             self.assertTrue(bridge.begin_operation("op-preloaded"))
+            self.assertEqual(poller_created, [client])
+
+    def test_ipython_extras_per_extra_cellmonitor_override(self):
+        from google.cloud.managed_spark_connect import _ipython
+
+        ip, fake_ext, loaded, unloaded, poller_created = (
+            self._setup_fake_cellmonitor_shell()
+        )
+        stdout_buf = io.StringIO()
+        p_mods, p_get_ip, p_stdout = self._patch_cellmonitor_env(
+            ip, fake_ext, stdout_buf
+        )
+        with p_mods, p_get_ip, p_stdout:
+            _ipython._init_extras()
+            self.assertEqual(loaded, [ip])
+
+            cfg = _ipython._get_or_create_config(ip)
+            cfg.enable_cellmonitor = False
+            self.assertEqual(unloaded, [ip])
+            self.assertNotIn("cellmonitor", ip.magics_manager.magics["line"])
+            bridge = _cell_monitoring.SessionCellMonitorBridge(mock.MagicMock())
+            self.assertFalse(bridge.begin_operation("op-disabled"))
+            self.assertEqual(poller_created, [])
+
+            # Explicit enable_cellmonitor = True beats enable_extras = False.
+            cfg.enable_extras = False
+            cfg.enable_cellmonitor = True
+            self.assertEqual(loaded, [ip, ip])
+            client = mock.MagicMock()
+            bridge = _cell_monitoring.SessionCellMonitorBridge(client)
+            self.assertTrue(bridge.begin_operation("op-pinned-on"))
             self.assertEqual(poller_created, [client])
 
 

@@ -31,23 +31,51 @@ _ENV_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
 # Module that must be installed for explore_dataframe() to be injected.
 _COLABSQLVIZ_MODULE = "google.colabsqlviz"
 
-# (extension module, magic package prefix, ((magic kind, magic name), ...),
-# magics_only). Each extension is only loaded if its module is installed.
-# Pure-magic extensions can be skipped once all their magics already exist;
-# extensions that also attach shell hooks still need to load.
+_EXPLORE_DATAFRAME_TRAIT = "enable_explore_dataframe"
+
+
+@dataclass(frozen=True)
+class _ExtensionExtra:
+    trait: str
+    ext_name: str
+    magic_pkg: str
+    magics: Tuple[Tuple[str, str], ...]
+    magics_only: bool
+    parent_ext: Optional[str] = None
+
+
+# Each extension is only loaded if its module is installed. Pure-magic
+# extensions can be skipped once all their magics already exist; extensions
+# that also attach shell hooks still need to load. %dpip and %%sparksql are
+# loaded via their separate submodules so they can be toggled independently.
 _EXTRAS_EXTENSIONS = (
-    (
-        "google.cloud.managed_spark_magics",
-        "google.cloud.managed_spark_magics",
-        (("line", "dpip"), ("line", "sparksql"), ("cell", "sparksql")),
-        True,
+    _ExtensionExtra(
+        trait="enable_dpip",
+        ext_name="google.cloud.managed_spark_magics.magics",
+        magic_pkg="google.cloud.managed_spark_magics.magics",
+        magics=(("line", "dpip"),),
+        magics_only=True,
+        parent_ext="google.cloud.managed_spark_magics",
     ),
-    (
-        "managed_spark_cell_monitoring.spark_connect",
-        "managed_spark_cell_monitoring",
-        (("line", "cellmonitor"),),
-        False,
+    _ExtensionExtra(
+        trait="enable_sparksql",
+        ext_name="google.cloud.managed_spark_magics.sparksql",
+        magic_pkg="google.cloud.managed_spark_magics.sparksql",
+        magics=(("line", "sparksql"), ("cell", "sparksql")),
+        magics_only=True,
+        parent_ext="google.cloud.managed_spark_magics",
     ),
+    _ExtensionExtra(
+        trait="enable_cellmonitor",
+        ext_name="managed_spark_cell_monitoring.spark_connect",
+        magic_pkg="managed_spark_cell_monitoring",
+        magics=(("line", "cellmonitor"),),
+        magics_only=False,
+    ),
+)
+_EXTENSION_BY_NAME = {ext.ext_name: ext for ext in _EXTRAS_EXTENSIONS}
+_EXTRA_TRAITS = (_EXPLORE_DATAFRAME_TRAIT,) + tuple(
+    ext.trait for ext in _EXTRAS_EXTENSIONS
 )
 
 
@@ -86,7 +114,39 @@ class ManagedSparkConnect(Configurable):
     enable_extras = Bool(
         help=(
             "Whether to automatically load the installed interactive extras "
-            "(explore_dataframe, %dpip, %%sparksql, %cellmonitor)."
+            "(explore_dataframe, %dpip, %%sparksql, %cellmonitor). Used as "
+            "the default for any per-extra enable_* option left as None."
+        ),
+    ).tag(config=True)
+    enable_explore_dataframe = Bool(
+        None,
+        allow_none=True,
+        help=(
+            "Whether to inject explore_dataframe() into the notebook "
+            "namespace. None inherits enable_extras."
+        ),
+    ).tag(config=True)
+    enable_dpip = Bool(
+        None,
+        allow_none=True,
+        help=(
+            "Whether to auto-load the %dpip magic. None inherits enable_extras."
+        ),
+    ).tag(config=True)
+    enable_sparksql = Bool(
+        None,
+        allow_none=True,
+        help=(
+            "Whether to auto-load the %sparksql / %%sparksql magics. None "
+            "inherits enable_extras."
+        ),
+    ).tag(config=True)
+    enable_cellmonitor = Bool(
+        None,
+        allow_none=True,
+        help=(
+            "Whether to auto-load the %cellmonitor extension. None inherits "
+            "enable_extras."
         ),
     ).tag(config=True)
 
@@ -96,24 +156,26 @@ class ManagedSparkConnect(Configurable):
         super().__init__(**kwargs)
         self._initialized = True
 
+    def is_enabled(self, trait_name: str) -> bool:
+        """Returns the effective enabled state for a per-extra trait."""
+        override = getattr(self, trait_name)
+        return self.enable_extras if override is None else override
+
     @default("enable_extras")
     def _default_enable_extras(self) -> bool:
         return _is_env_extras_enabled()
 
-    @observe("enable_extras")
-    def _observe_enable_extras(self, change: Dict[str, Any]) -> None:
+    @observe("enable_extras", *_EXTRA_TRAITS)
+    def _observe_extras(self, change: Dict[str, Any]) -> None:
         # Traitlets applies file-based config inside `super().__init__()`, and
         # the resulting notification fires before the shell has been wired up.
-        # Skip it: `_init_extras` loads the extras once construction is done.
+        # Skip it: `_init_extras` reconciles the extras once construction is
+        # done.
         if not getattr(self, "_initialized", False):
             return
         shell = self._shell or self.parent
-        if shell is None:
-            return
-        if change["new"]:
-            _load_extras_for_shell(shell)
-        else:
-            _unload_extras_for_shell(shell)
+        if shell is not None:
+            _sync_extras_for_shell(shell, self)
 
 
 @dataclass
@@ -124,6 +186,10 @@ class _ShellExtrasState:
     # Per extension we loaded, the (kind, name) magics it added. Magics that
     # already existed under the same name were put back and are not listed.
     added_magics: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    # Last effective enabled state reconciled for each per-extra trait, so
+    # batched updates under hold_trait_notifications() don't miss transitions
+    # and unchanged extras aren't re-checked.
+    applied: Dict[str, bool] = field(default_factory=dict)
     config_instance: Optional[ManagedSparkConnect] = None
 
 
@@ -305,15 +371,11 @@ def _magics_display_names(magics: Sequence[Tuple[str, str]]) -> List[str]:
     ]
 
 
-def _load_extras_for_shell(ip: Any) -> None:
-    state = _get_shell_state(ip)
+def _try_load_explore_dataframe(
+    ip: Any, state: _ShellExtrasState, loaded: List[str]
+) -> bool:
+    """Attempts to inject explore_dataframe(); returns False on error."""
     target_name = "explore_dataframe"
-    failed = False
-    # Only what this call loaded; anything that was already present, whether
-    # from us or the user, is not news.
-    loaded: List[str] = []
-
-    # 1. Inject explore_dataframe from google-colabsqlviz
     try:
         user_ns = getattr(ip, "user_ns", None)
         if not _is_module_available(_COLABSQLVIZ_MODULE):
@@ -351,62 +413,19 @@ def _load_extras_for_shell(ip: Any) -> None:
                         f" Did not inject \033[1m{target_name}()\033[0m"
                         f" because it is already defined as: {val_repr}"
                     )
+        return True
     except Exception:
         logger.debug(
             "Failed to inject %s into IPython user_ns",
             target_name,
             exc_info=True,
         )
-        failed = True
-
-    # 2. Load magic extensions
-    ext_mgr = getattr(ip, "extension_manager", None)
-    if ext_mgr is not None and hasattr(ext_mgr, "load_extension"):
-        for ext_name, _magic_pkg, magics, magics_only in _EXTRAS_EXTENSIONS:
-            try:
-                if ext_name in state.loaded_extensions or (
-                    _is_extension_loaded(
-                        ip, ext_name, magics, magics_only=magics_only
-                    )
-                ):
-                    continue
-                if not _is_module_available(ext_name):
-                    logger.debug(
-                        "Not loading IPython extension %s: not installed",
-                        ext_name,
-                    )
-                    continue
-                # A magic of the same name from somewhere else (e.g. the
-                # sparksql-magic package) must survive our extension loading.
-                existing = _present_magics(ip, magics)
-                res = ext_mgr.load_extension(ext_name)
-                if res is None:
-                    shell_magics = _shell_magics(ip)
-                    for (kind, name), fn in existing.items():
-                        shell_magics.setdefault(kind, {})[name] = fn
-                    added = [m for m in magics if m not in existing]
-                    state.loaded_extensions.add(ext_name)
-                    state.added_magics[ext_name] = added
-                    loaded.extend(_magics_display_names(added))
-            except Exception:
-                logger.debug(
-                    "Failed to load IPython extension %s",
-                    ext_name,
-                    exc_info=True,
-                )
-                failed = True
-
-    if loaded:
-        _print_extras_loaded(loaded)
-    if failed:
-        _print_extras_failure()
+        return False
 
 
-def _unload_extras_for_shell(ip: Any) -> None:
-    state = _get_shell_state(ip)
+def _unload_explore_dataframe(ip: Any, state: _ShellExtrasState) -> None:
     target_name = "explore_dataframe"
-
-    # 1. Remove explore_dataframe only if we injected it and it wasn't overwritten
+    # Remove explore_dataframe only if we injected it and it wasn't overwritten.
     try:
         if state.injected_explore_dataframe is not None:
             user_ns = getattr(ip, "user_ns", None)
@@ -423,50 +442,143 @@ def _unload_extras_for_shell(ip: Any) -> None:
             exc_info=True,
         )
 
-    # 2. Unload only the extensions that we loaded
+
+def _try_load_extension_extra(
+    ip: Any,
+    state: _ShellExtrasState,
+    ext: _ExtensionExtra,
+    loaded: List[str],
+) -> bool:
+    """Attempts to load `ext`; returns False on error."""
+    ext_mgr = getattr(ip, "extension_manager", None)
+    if ext_mgr is None or not hasattr(ext_mgr, "load_extension"):
+        return True
+    try:
+        if ext.ext_name in state.loaded_extensions or _is_extension_loaded(
+            ip, ext.ext_name, ext.magics, magics_only=ext.magics_only
+        ):
+            return True
+        if not _is_module_available(ext.ext_name):
+            logger.debug(
+                "Not loading IPython extension %s: not installed",
+                ext.ext_name,
+            )
+            return True
+        # A magic of the same name from somewhere else (e.g. the
+        # sparksql-magic package) must survive our extension loading.
+        existing = _present_magics(ip, ext.magics)
+        res = ext_mgr.load_extension(ext.ext_name)
+        if res is None:
+            shell_magics = _shell_magics(ip)
+            for (kind, name), fn in existing.items():
+                shell_magics.setdefault(kind, {})[name] = fn
+            added = [m for m in ext.magics if m not in existing]
+            state.loaded_extensions.add(ext.ext_name)
+            state.added_magics[ext.ext_name] = added
+            loaded.extend(_magics_display_names(added))
+        return True
+    except Exception:
+        logger.debug(
+            "Failed to load IPython extension %s",
+            ext.ext_name,
+            exc_info=True,
+        )
+        return False
+
+
+def _unload_extension_extra(
+    ip: Any, state: _ShellExtrasState, ext: _ExtensionExtra
+) -> None:
+    if ext.ext_name not in state.loaded_extensions:
+        return
     ext_mgr = getattr(ip, "extension_manager", None)
     loaded = getattr(ext_mgr, "loaded", None)
+    added = state.added_magics.pop(ext.ext_name, ())
+    # If the user explicitly loaded the umbrella extension after auto-load,
+    # hand ownership of its magics over instead of removing them underneath it;
+    # discarding the sub-extension name lets a later `%unload_ext` of the
+    # umbrella package clean them up.
+    if (
+        ext.parent_ext is not None
+        and isinstance(loaded, (set, dict, list, tuple))
+        and ext.parent_ext in loaded
+    ):
+        if isinstance(loaded, set):
+            loaded.discard(ext.ext_name)
+        state.loaded_extensions.discard(ext.ext_name)
+        return
+    # Magics from this extension that were already present before we loaded
+    # must survive unload.
+    preserved = _present_magics(ip, [m for m in ext.magics if m not in added])
+    try:
+        if ext_mgr is not None and hasattr(ext_mgr, "unload_extension"):
+            ext_mgr.unload_extension(ext.ext_name)
+    except Exception:
+        logger.debug(
+            "Failed to unload IPython extension %s",
+            ext.ext_name,
+            exc_info=True,
+        )
+    try:
+        shell_magics = _shell_magics(ip)
+        for (kind, name), fn in preserved.items():
+            shell_magics.setdefault(kind, {})[name] = fn
+        for kind, name in added:
+            kind_dict = shell_magics.get(kind)
+            if isinstance(kind_dict, dict) and _is_from_module(
+                kind_dict.get(name), ext.magic_pkg
+            ):
+                del kind_dict[name]
+        if isinstance(loaded, set):
+            loaded.discard(ext.ext_name)
+    except Exception:
+        logger.debug(
+            "Failed to clean up magics for extension %s",
+            ext.ext_name,
+            exc_info=True,
+        )
+    state.loaded_extensions.discard(ext.ext_name)
 
-    for ext_name, magic_pkg, magics, _magics_only in _EXTRAS_EXTENSIONS:
-        if ext_name in state.loaded_extensions:
-            added = state.added_magics.pop(ext_name, ())
-            # Magics from this extension that were already present before we
-            # loaded (e.g. from `%load_ext ...sparksql`) must survive unload.
-            preserved = _present_magics(
-                ip, [m for m in magics if m not in added]
-            )
-            try:
-                if ext_mgr is not None and hasattr(ext_mgr, "unload_extension"):
-                    ext_mgr.unload_extension(ext_name)
-            except Exception:
-                logger.debug(
-                    "Failed to unload IPython extension %s",
-                    ext_name,
-                    exc_info=True,
-                )
-            try:
-                shell_magics = _shell_magics(ip)
-                for (kind, name), fn in preserved.items():
-                    shell_magics.setdefault(kind, {})[name] = fn
-                for kind, name in added:
-                    kind_dict = shell_magics.get(kind)
-                    if isinstance(kind_dict, dict) and _is_from_module(
-                        kind_dict.get(name), magic_pkg
-                    ):
-                        del kind_dict[name]
-                if isinstance(loaded, set):
-                    loaded.discard(ext_name)
-            except Exception:
-                logger.debug(
-                    "Failed to clean up magics for extension %s",
-                    ext_name,
-                    exc_info=True,
-                )
-            state.loaded_extensions.discard(ext_name)
+
+def _sync_extras_for_shell(ip: Any, cfg: ManagedSparkConnect) -> None:
+    """Loads enabled extras and unloads disabled ones we previously loaded."""
+    state = _get_shell_state(ip)
+    desired = {trait: cfg.is_enabled(trait) for trait in _EXTRA_TRAITS}
+    selected = {
+        trait for trait, on in desired.items() if state.applied.get(trait) != on
+    }
+    if not selected:
+        return
+    state.applied.update(desired)
+    failed = False
+    # Only what this call loaded; anything that was already present, whether
+    # from us or the user, is not news.
+    loaded: List[str] = []
+
+    if _EXPLORE_DATAFRAME_TRAIT in selected:
+        if desired[_EXPLORE_DATAFRAME_TRAIT]:
+            if not _try_load_explore_dataframe(ip, state, loaded):
+                failed = True
+        else:
+            _unload_explore_dataframe(ip, state)
+
+    for ext in _EXTRAS_EXTENSIONS:
+        if ext.trait not in selected:
+            continue
+        if desired[ext.trait]:
+            if not _try_load_extension_extra(ip, state, ext, loaded):
+                failed = True
+        else:
+            _unload_extension_extra(ip, state, ext)
+
+    if loaded:
+        _print_extras_loaded(loaded)
+    if failed:
+        _print_extras_failure()
 
 
 def _is_extension_disabled_for_current_shell(ext_name: str) -> bool:
-    """Whether interactive extras were explicitly turned off for this shell."""
+    """Whether an interactive extra extension is turned off for this shell."""
     ip_mod = sys.modules.get("IPython")
     get_ipython = getattr(ip_mod, "get_ipython", None)
     if not callable(get_ipython):
@@ -478,7 +590,11 @@ def _is_extension_disabled_for_current_shell(ext_name: str) -> bool:
     if state is None or state.shell is not ip:
         return False
     cfg = state.config_instance
-    if cfg is None or cfg.enable_extras:
+    if cfg is None:
+        return False
+    ext = _EXTENSION_BY_NAME.get(ext_name)
+    enabled = cfg.enable_extras if ext is None else cfg.is_enabled(ext.trait)
+    if enabled:
         return False
     ext_mgr = getattr(ip, "extension_manager", None)
     loaded = getattr(ext_mgr, "loaded", None)
@@ -500,13 +616,11 @@ def _init_extras() -> None:
         if ip is None:
             return
 
-        # `cfg.enable_extras` already folds in both the environment variable
-        # (via the trait's dynamic default) and any explicit configuration, and
-        # it is the same value `%config` toggles later, so it is the only thing
-        # that should be consulted here.
+        # Each trait's effective value already folds in both the environment
+        # variable (via `enable_extras`'s dynamic default) and any explicit
+        # configuration, matching what `%config` toggles later.
         cfg = _get_or_create_config(ip)
-        if cfg.enable_extras:
-            _load_extras_for_shell(ip)
+        _sync_extras_for_shell(ip, cfg)
     except Exception:
         logger.debug(
             "Failed to initialize IPython extras on import", exc_info=True

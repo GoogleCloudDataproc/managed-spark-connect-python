@@ -306,6 +306,21 @@ Or at runtime:
 
 An explicit IPython setting takes precedence over the environment variable.
 
+To control individual extras through IPython config (or `%config`), set any of
+`enable_explore_dataframe`, `enable_dpip`, `enable_sparksql`, or
+`enable_cellmonitor` on `ManagedSparkConnect`. Each defaults to `None` (inherit
+`enable_extras`), and an explicit `True` or `False` overrides `enable_extras`
+(so setting a per-extra option to `True` also overrides
+`MANAGED_SPARK_CONNECT_ENABLE_EXTRAS=false`). Auto-loaded `%dpip` and
+`%%sparksql` are registered via their submodules rather than the umbrella
+`google.cloud.managed_spark_magics` extension, so disable or unload them with
+`%config` rather than `%unload_ext google.cloud.managed_spark_magics`:
+
+```python
+c.ManagedSparkConnect.enable_explore_dataframe = False
+c.ManagedSparkConnect.enable_cellmonitor = False
+```
+
 ### Bundled Magics
 
 These are loaded with the interactive extras, or explicitly with
