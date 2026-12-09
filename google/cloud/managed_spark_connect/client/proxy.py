@@ -425,6 +425,35 @@ def _short_message(exc):
     return message
 
 
+def _try_refresh_after_401(sent_token, recorder):
+    """Refresh credentials once after a 401; return new creds or ``None``.
+
+    Never raises: refresh errors are logged at DEBUG so the caller preserves
+    the original upstream 401 error. If the refreshed token matches
+    ``sent_token``, the cached entry is evicted and ``None`` is returned.
+    """
+    try:
+        refreshed_creds = get_refreshed_credentials(
+            recorder=recorder, stale_token=sent_token
+        )
+    except Exception:
+        logger.debug(
+            "Credential refresh after WebSocket 401 failed",
+            exc_info=True,
+        )
+        return None
+    refreshed_token = getattr(refreshed_creds, "token", None)
+    if (
+        isinstance(refreshed_token, str)
+        and refreshed_token
+        and refreshed_token != sent_token
+    ):
+        return refreshed_creds
+    if refreshed_creds is not None:
+        _evict_credentials(refreshed_creds)
+    return None
+
+
 def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
     """Create a socket-like connection to the given hostname using websocket.
 
@@ -451,42 +480,20 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
             try:
                 return _open_websocket(hostname, path, sent_token, recorder)
             except Exception as exc:
-                http_status = _http_status_of(exc)
-                if http_status == 401 and creds is not None:
-                    error_body = _extract_ws_error_body(exc)
-                    error_exc = exc
-                    # Only surfaced 401s fast-fail with UNAUTHENTICATED (no
-                    # gRPC retry), so refresh once inline here; bodyless/HTML
-                    # 401s evict cached creds and return HTTP 502 so gRPC
-                    # retries on its own.
-                    if error_body is not None:
-                        refreshed_creds = None
-                        try:
-                            refreshed_creds = get_refreshed_credentials(
-                                recorder=recorder, stale_token=sent_token
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Credential refresh after WebSocket 401 failed",
-                                exc_info=True,
-                            )
-                        refreshed_token = (
-                            getattr(refreshed_creds, "token", None)
-                            if refreshed_creds is not None
-                            else None
-                        )
-                        if (
-                            isinstance(refreshed_token, str)
-                            and refreshed_token
-                            and refreshed_token != sent_token
-                        ):
-                            creds = refreshed_creds
-                            return _open_websocket(
-                                hostname, path, refreshed_token, recorder
-                            )
-                        if refreshed_creds is not None:
-                            _evict_credentials(refreshed_creds)
-                raise
+                # Only surfaced 401s fast-fail with UNAUTHENTICATED (no gRPC
+                # retry), so refresh once inline; bodyless/HTML 401s evict
+                # cached creds and return HTTP 502 so gRPC retries on its own.
+                if _http_status_of(exc) != 401 or creds is None:
+                    raise
+                error_body = _extract_ws_error_body(exc)
+                error_exc = exc
+                if error_body is None:
+                    raise
+                refreshed = _try_refresh_after_401(sent_token, recorder)
+                if refreshed is None:
+                    raise
+            creds = refreshed
+            return _open_websocket(hostname, path, refreshed.token, recorder)
         except Exception as exc:
             http_status = _http_status_of(exc)
             if http_status == 401 and creds is not None:
