@@ -330,8 +330,6 @@ def _extract_session_auth_error(
                 code = code_fn()
             except Exception:
                 code = None
-        if code is None:
-            code = getattr(cur, "_grpc_status_code", None)
         if code in (
             grpc.StatusCode.UNAUTHENTICATED,
             grpc.StatusCode.PERMISSION_DENIED,
@@ -345,6 +343,10 @@ def _extract_session_auth_error(
                     detail = None
             message = detail or str(exc) or str(cur)
             return SessionAuthError(message)
+        # PySpark's SparkConnectClient._handle_rpc_error() runs
+        # `raise SparkConnectGrpcException(status.message) from None` inside
+        # `except grpc.RpcError`, which suppresses traceback display but keeps
+        # the original RpcError attached to `__context__`.
         cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
     return None
 
@@ -1965,8 +1967,6 @@ class ManagedSparkSession(SparkSession):
             """
             try:
                 spark_version = self._check_new_session(session, session_name)
-            except SessionAuthError:
-                raise
             except SessionNotActiveError:
                 session._abandon()
                 return None

@@ -22,7 +22,6 @@ import os
 import re
 import secrets
 import socket
-import struct
 import threading
 import time
 
@@ -33,6 +32,7 @@ from google import auth as googleauth
 from google.auth.transport import requests as googleauthrequests
 
 from google.cloud.managed_spark_connect import environment
+from google.cloud.managed_spark_connect.client import _h2_error
 from google.cloud.managed_spark_connect.instrumentation import NOOP_RECORDER
 
 logger = logging.getLogger(__name__)
@@ -328,45 +328,8 @@ class _WebSocketHttpError(Exception):
         super().__init__(f"HTTP {status_code}: {message}")
 
 
-_WS_HTTP_TO_GRPC_STATUS = {
-    401: 16,  # UNAUTHENTICATED
-    403: 7,  # PERMISSION_DENIED
-}
-
 _WS_ERROR_BODY_MAX_BYTES = 16384
-_REJECTED_WS_MEDIA_TYPES = frozenset(
-    (
-        "text/html",
-        "application/xhtml+xml",
-        "application/octet-stream",
-    )
-)
-_REJECTED_WS_MEDIA_PREFIXES = (
-    "image/",
-    "audio/",
-    "video/",
-    "font/",
-)
-
-_HTML_TAG_START_RE = re.compile(
-    r"(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)",
-    re.IGNORECASE,
-)
 _UNSAFE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-
-_H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-_H2_FRAME_HEADERS = 0x01
-_H2_FRAME_SETTINGS = 0x04
-_H2_FRAME_PING = 0x06
-_H2_FRAME_GOAWAY = 0x07
-_H2_FRAME_CONTINUATION = 0x09
-_H2_FLAG_END_STREAM = 0x01
-_H2_FLAG_ACK = 0x01
-_H2_FLAG_END_HEADERS = 0x04
-_H2_MAX_CLIENT_FRAME_LEN = 65536
-_H2_ERROR_HPACK_MAX_BYTES = 7168
-_H2_ERROR_TIMEOUT_S = 5.0
-_H2_ERROR_DRAIN_TIMEOUT_S = 0.25
 
 
 def _http_status_of(exc):
@@ -375,41 +338,11 @@ def _http_status_of(exc):
     return status if isinstance(status, int) else None
 
 
-def _looks_like_html(text: str) -> bool:
-    """Return True if ``text`` starts with an HTML/XHTML document."""
-    pos = 0
-    length = len(text)
-    if pos < length and text[pos] == "\ufeff":
-        pos += 1
-    while pos < length:
-        while pos < length and text[pos].isspace():
-            pos += 1
-        if text.startswith("<!--", pos):
-            end = text.find("-->", pos + 4)
-            if end == -1:
-                return False
-            pos = end + 3
-            continue
-        if (
-            text[pos : pos + 5].lower() == "<?xml"
-            and pos + 5 < length
-            and (text[pos + 5].isspace() or text[pos + 5] == "?")
-        ):
-            end = text.find("?>", pos + 5)
-            if end == -1:
-                return False
-            pos = end + 2
-            continue
-        break
-    return bool(_HTML_TAG_START_RE.match(text, pos))
-
-
 def _extract_ws_error_body(exc):
     """Extract and sanitize a plain-text body from a rejected WS handshake.
 
-    Returns ``None`` when the response has no body, carries HTML/XHTML or
-    binary media, or is empty after stripping unsafe control characters, so
-    callers fall back to the existing HTTP 502 response.
+    Accepts ``text/plain`` (or an omitted ``Content-Type`` header) and rejects
+    markup-prefixed or empty bodies so callers fall back to HTTP 502.
     """
     response = getattr(exc, "response", None)
     if response is None:
@@ -417,16 +350,12 @@ def _extract_ws_error_body(exc):
     headers = getattr(response, "headers", None)
     if headers is not None and callable(getattr(headers, "get", None)):
         try:
-            content_type = headers.get("content-type") or headers.get(
-                "Content-Type"
-            )
+            content_type = headers.get("content-type")
         except Exception:
             content_type = None
         if isinstance(content_type, str):
             media_type = content_type.split(";", 1)[0].strip().lower()
-            if media_type in _REJECTED_WS_MEDIA_TYPES or media_type.startswith(
-                _REJECTED_WS_MEDIA_PREFIXES
-            ):
+            if media_type and media_type != "text/plain":
                 return None
     body = getattr(response, "body", None)
     if isinstance(body, (bytes, bytearray, memoryview)):
@@ -438,298 +367,9 @@ def _extract_ws_error_body(exc):
         return None
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _UNSAFE_CONTROL_RE.sub("", text).strip().lstrip("\ufeff").strip()
-    if not text or _looks_like_html(text):
+    if not text or text.startswith("<"):
         return None
     return text
-
-
-def _encode_hpack_int(
-    value: int, prefix_bits: int, prefix_mask: int = 0
-) -> bytes:
-    """Encode an integer per RFC 7541 §5.1."""
-    max_prefix = (1 << prefix_bits) - 1
-    if value < max_prefix:
-        return bytes([prefix_mask | value])
-    out = bytearray([prefix_mask | max_prefix])
-    value -= max_prefix
-    while value >= 128:
-        out.append((value & 0x7F) | 0x80)
-        value >>= 7
-    out.append(value)
-    return bytes(out)
-
-
-def _encode_hpack_str(data: bytes) -> bytes:
-    """Encode an un-Huffmanned HPACK string literal (RFC 7541 §5.2)."""
-    return _encode_hpack_int(len(data), 7, 0) + data
-
-
-def _encode_hpack_never_indexed(name: bytes, value: bytes) -> bytes:
-    """Encode a never-indexed literal header field (RFC 7541 §6.2.3)."""
-    return b"\x10" + _encode_hpack_str(name) + _encode_hpack_str(value)
-
-
-def _encode_protobuf_varint(value: int) -> bytes:
-    """Encode a non-negative integer as a protobuf base-128 varint."""
-    out = bytearray()
-    while True:
-        byte = value & 0x7F
-        value >>= 7
-        if value:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            break
-    return bytes(out)
-
-
-def _encode_grpc_status_details_bin(code: int, message: str) -> bytes:
-    """Encode ``google.rpc.Status`` as unpadded base64."""
-    proto = bytearray()
-    if code:
-        proto.append(0x08)  # field 1 (code), varint
-        proto.extend(_encode_protobuf_varint(code))
-    msg_bytes = message.encode("utf-8")
-    if msg_bytes:
-        proto.append(0x12)  # field 2 (message), length-delimited
-        proto.extend(_encode_protobuf_varint(len(msg_bytes)))
-        proto.extend(msg_bytes)
-    return base64.b64encode(bytes(proto)).rstrip(b"=")
-
-
-def _percent_encode_grpc_message(message: str) -> bytes:
-    """Percent-encode UTF-8 per the gRPC over HTTP/2 ``grpc-message`` spec."""
-    out = bytearray()
-    for byte in message.encode("utf-8"):
-        if 0x20 <= byte <= 0x7E and byte != 0x25:
-            out.append(byte)
-        else:
-            out.extend(f"%{byte:02X}".encode("ascii"))
-    return bytes(out)
-
-
-def _build_grpc_error_hpack_block(
-    grpc_status: int,
-    message: str,
-    max_bytes: int = _H2_ERROR_HPACK_MAX_BYTES,
-) -> bytes:
-    """Build a Trailers-Only HPACK header block capped at ``max_bytes``."""
-    status_bytes = str(grpc_status).encode("ascii")
-
-    def encode_block(msg: str) -> bytes:
-        return b"".join(
-            (
-                _encode_hpack_never_indexed(b":status", b"200"),
-                _encode_hpack_never_indexed(
-                    b"content-type", b"application/grpc"
-                ),
-                _encode_hpack_never_indexed(b"grpc-status", status_bytes),
-                _encode_hpack_never_indexed(
-                    b"grpc-message", _percent_encode_grpc_message(msg)
-                ),
-                _encode_hpack_never_indexed(
-                    b"grpc-status-details-bin",
-                    _encode_grpc_status_details_bin(grpc_status, msg),
-                ),
-            )
-        )
-
-    block = encode_block(message)
-    if len(block) <= max_bytes:
-        return block
-
-    suffix = "..."
-    lo = 0
-    hi = len(message)
-    best = None
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        candidate = encode_block(message[:mid] + suffix)
-        if len(candidate) <= max_bytes:
-            best = candidate
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    if best is not None:
-        return best
-    return encode_block("")
-
-
-def _h2_frame(
-    frame_type: int, flags: int, stream_id: int, payload: bytes = b""
-) -> bytes:
-    """Serialize a single HTTP/2 frame (RFC 9113 §4.1)."""
-    length = len(payload)
-    header = struct.pack(
-        "!BBBBBI",
-        (length >> 16) & 0xFF,
-        (length >> 8) & 0xFF,
-        length & 0xFF,
-        frame_type,
-        flags,
-        stream_id & 0x7FFFFFFF,
-    )
-    return header + payload
-
-
-def _recv_exact_with_deadline(sock, length: int, deadline: float):
-    """Read exactly ``length`` bytes before ``deadline``, or return ``None``."""
-    buf = bytearray()
-    while len(buf) < length:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        sock.settimeout(remaining)
-        try:
-            chunk = sock.recv(length - len(buf))
-        except TimeoutError:
-            return None
-        except OSError:
-            return None
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _try_send_grpc_http2_error(
-    conn, leftover: bytes, exc: _WebSocketHttpError
-) -> bool:
-    """Complete a minimal HTTP/2 exchange to return a gRPC Trailers-Only error.
-
-    Returns ``False`` only if the error could not be sent before writing
-    ``HTTP/1.1 200 Connection Established`` (so the caller may fall back to
-    ``_HTTP_502_RESPONSE``). Once ``200 Connection Established`` is written,
-    returns ``True`` so the caller never writes an HTTP/1.1 502 onto an
-    established HTTP/2 stream.
-    """
-    grpc_status = _WS_HTTP_TO_GRPC_STATUS.get(exc.status_code)
-    if grpc_status is None:
-        return False
-    hpack_block = _build_grpc_error_hpack_block(grpc_status, exc.message)
-    deadline = time.monotonic() + _H2_ERROR_TIMEOUT_S
-    try:
-        conn.settimeout(_H2_ERROR_TIMEOUT_S)
-        conn.sendall(_HTTP_200_RESPONSE)
-    except OSError:
-        return False
-
-    client_sock = _PrefixedSocket(conn, leftover) if leftover else conn
-    try:
-        preface = _recv_exact_with_deadline(
-            client_sock, len(_H2_CLIENT_PREFACE), deadline
-        )
-        if preface != _H2_CLIENT_PREFACE:
-            return True
-
-        # Send server empty SETTINGS so C-core HTTP/2 completes its handshake.
-        conn.sendall(_h2_frame(_H2_FRAME_SETTINGS, 0x00, 0))
-
-        target_stream_id = None
-        while time.monotonic() < deadline:
-            frame_hdr = _recv_exact_with_deadline(client_sock, 9, deadline)
-            if frame_hdr is None:
-                return True
-            b0, b1, b2, ftype, flags, raw_sid = struct.unpack(
-                "!BBBBBI", frame_hdr
-            )
-            length = (b0 << 16) | (b1 << 8) | b2
-            stream_id = raw_sid & 0x7FFFFFFF
-            if length > _H2_MAX_CLIENT_FRAME_LEN:
-                return True
-            payload = (
-                _recv_exact_with_deadline(client_sock, length, deadline)
-                if length
-                else b""
-            )
-            if payload is None:
-                return True
-
-            if ftype == _H2_FRAME_SETTINGS and not (flags & _H2_FLAG_ACK):
-                conn.sendall(_h2_frame(_H2_FRAME_SETTINGS, _H2_FLAG_ACK, 0))
-            elif ftype == _H2_FRAME_PING and not (flags & _H2_FLAG_ACK):
-                conn.sendall(
-                    _h2_frame(
-                        _H2_FRAME_PING,
-                        _H2_FLAG_ACK,
-                        0,
-                        payload[:8].ljust(8, b"\x00"),
-                    )
-                )
-            elif ftype == _H2_FRAME_HEADERS:
-                # RFC 9113 §5.1.1: client-initiated stream IDs are odd > 0.
-                if stream_id == 0 or stream_id % 2 == 0:
-                    return True
-                target_stream_id = stream_id
-                while not (flags & _H2_FLAG_END_HEADERS):
-                    cont_hdr = _recv_exact_with_deadline(
-                        client_sock, 9, deadline
-                    )
-                    if cont_hdr is None:
-                        return True
-                    cb0, cb1, cb2, ctype, flags, raw_csid = struct.unpack(
-                        "!BBBBBI", cont_hdr
-                    )
-                    clen = (cb0 << 16) | (cb1 << 8) | cb2
-                    csid = raw_csid & 0x7FFFFFFF
-                    if (
-                        ctype != _H2_FRAME_CONTINUATION
-                        or csid != target_stream_id
-                        or clen > _H2_MAX_CLIENT_FRAME_LEN
-                    ):
-                        return True
-                    if (
-                        clen
-                        and _recv_exact_with_deadline(
-                            client_sock, clen, deadline
-                        )
-                        is None
-                    ):
-                        return True
-                break
-            elif ftype == _H2_FRAME_GOAWAY:
-                return True
-
-        if target_stream_id is None:
-            return True
-
-        # Trailers-Only gRPC error response + graceful GOAWAY(NO_ERROR) so
-        # C-core gRPC returns cleanly to IDLE instead of TRANSIENT_FAILURE.
-        conn.settimeout(_H2_ERROR_TIMEOUT_S)
-        conn.sendall(
-            _h2_frame(
-                _H2_FRAME_HEADERS,
-                _H2_FLAG_END_STREAM | _H2_FLAG_END_HEADERS,
-                target_stream_id,
-                hpack_block,
-            )
-            + _h2_frame(
-                _H2_FRAME_GOAWAY,
-                0x00,
-                0,
-                struct.pack("!II", target_stream_id, 0),
-            )
-        )
-        # Half-close write side and briefly drain until the client closes so
-        # unread client frames never trigger a TCP RST that drops our response.
-        try:
-            conn.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        drain_deadline = time.monotonic() + _H2_ERROR_DRAIN_TIMEOUT_S
-        while True:
-            rem = drain_deadline - time.monotonic()
-            if rem <= 0:
-                break
-            conn.settimeout(rem)
-            try:
-                if not conn.recv(4096):
-                    break
-            except (TimeoutError, OSError):
-                break
-    except OSError:
-        pass
-    return True
 
 
 def _open_websocket(hostname, path, token, recorder):
@@ -803,6 +443,8 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
     path = "tcp-over-websocket-bridge/35218cb7-1201-4940-89e8-48d8f03fed96"
     with recorder.span("proxy.ws_connect", conn=conn_number, host=hostname):
         creds = None
+        error_body = None
+        error_exc = None
         try:
             creds = get_refreshed_credentials(recorder=recorder)
             sent_token = getattr(creds, "token", None)
@@ -810,37 +452,40 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
                 return _open_websocket(hostname, path, sent_token, recorder)
             except Exception as exc:
                 http_status = _http_status_of(exc)
-                if (
-                    http_status == 401
-                    and creds is not None
-                    and _extract_ws_error_body(exc) is not None
-                ):
-                    refreshed_creds = None
-                    try:
-                        refreshed_creds = get_refreshed_credentials(
-                            recorder=recorder, stale_token=sent_token
+                if http_status == 401 and creds is not None:
+                    error_body = _extract_ws_error_body(exc)
+                    error_exc = exc
+                    # Only surfaced 401s fast-fail with UNAUTHENTICATED (no
+                    # gRPC retry), so refresh once inline here; bodyless/HTML
+                    # 401s evict cached creds and return HTTP 502 so gRPC
+                    # retries on its own.
+                    if error_body is not None:
+                        refreshed_creds = None
+                        try:
+                            refreshed_creds = get_refreshed_credentials(
+                                recorder=recorder, stale_token=sent_token
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Credential refresh after WebSocket 401 failed",
+                                exc_info=True,
+                            )
+                        refreshed_token = (
+                            getattr(refreshed_creds, "token", None)
+                            if refreshed_creds is not None
+                            else None
                         )
-                    except Exception:
-                        logger.debug(
-                            "Credential refresh after WebSocket 401 failed",
-                            exc_info=True,
-                        )
-                    refreshed_token = (
-                        getattr(refreshed_creds, "token", None)
-                        if refreshed_creds is not None
-                        else None
-                    )
-                    if (
-                        isinstance(refreshed_token, str)
-                        and refreshed_token
-                        and refreshed_token != sent_token
-                    ):
-                        creds = refreshed_creds
-                        return _open_websocket(
-                            hostname, path, refreshed_token, recorder
-                        )
-                    if refreshed_creds is not None:
-                        _evict_credentials(refreshed_creds)
+                        if (
+                            isinstance(refreshed_token, str)
+                            and refreshed_token
+                            and refreshed_token != sent_token
+                        ):
+                            creds = refreshed_creds
+                            return _open_websocket(
+                                hostname, path, refreshed_token, recorder
+                            )
+                        if refreshed_creds is not None:
+                            _evict_credentials(refreshed_creds)
                 raise
         except Exception as exc:
             http_status = _http_status_of(exc)
@@ -853,8 +498,12 @@ def connect_tcp_bridge(hostname, recorder=NOOP_RECORDER, conn_number=None):
                     error_type=type(exc).__name__,
                     http_status=http_status,
                 )
-            if http_status in _WS_HTTP_TO_GRPC_STATUS:
-                body = _extract_ws_error_body(exc)
+            if http_status in _h2_error.WS_HTTP_TO_GRPC_STATUS:
+                body = (
+                    error_body
+                    if exc is error_exc
+                    else _extract_ws_error_body(exc)
+                )
                 if body is not None:
                     raise _WebSocketHttpError(http_status, body) from exc
             raise
@@ -1396,7 +1045,16 @@ def forward_connection(
             try:
                 ws_cm = connect_tcp_bridge(target_host, recorder, conn_number)
             except _WebSocketHttpError as exc:
-                if not _try_send_grpc_http2_error(conn, leftover, exc):
+                client_sock = (
+                    _PrefixedSocket(conn, leftover) if leftover else conn
+                )
+                if not _h2_error.try_send_grpc_http2_error(
+                    conn,
+                    exc.status_code,
+                    exc.message,
+                    client_sock=client_sock,
+                    http_200_response=_HTTP_200_RESPONSE,
+                ):
                     _try_send_http_response(conn, _HTTP_502_RESPONSE)
                 raise
             except Exception:

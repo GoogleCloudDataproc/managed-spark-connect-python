@@ -41,7 +41,7 @@ import websockets.sync.server as websocketserver
 
 from google.cloud.managed_spark_connect import ManagedSparkSession
 from google.cloud.managed_spark_connect import session as session_mod
-from google.cloud.managed_spark_connect.client import core, proxy
+from google.cloud.managed_spark_connect.client import _h2_error, core, proxy
 from google.cloud.managed_spark_connect.exceptions import (
     ManagedSparkConnectException,
     SessionAuthError,
@@ -111,9 +111,11 @@ def test_extract_ws_error_body_sanitizes_and_rejects_html_binary_and_empty():
     exc = _make_ws_invalid_status(401, raw)
     assert proxy._extract_ws_error_body(exc) == f"{oauth_url}[31m[1m"
 
-    # UTF-8 BOM on plain text is stripped cleanly.
+    # UTF-8 BOM on plain text and omitted Content-Type are accepted.
     bom_plain = _make_ws_invalid_status(401, b"\xef\xbb\xbfSign in here")
     assert proxy._extract_ws_error_body(bom_plain) == "Sign in here"
+    no_ct = _make_ws_invalid_status(401, b"Sign in here", content_type="")
+    assert proxy._extract_ws_error_body(no_ct) == "Sign in here"
 
     assert (
         proxy._extract_ws_error_body(_make_ws_invalid_status(401, b"")) is None
@@ -121,7 +123,7 @@ def test_extract_ws_error_body_sanitizes_and_rejects_html_binary_and_empty():
     ws_empty = _make_ws_invalid_status(401, b"   \r\n\x00")
     assert proxy._extract_ws_error_body(ws_empty) is None
 
-    # HTML/XHTML variants (with BOM, XML prolog, comments, or Content-Type).
+    # Markup bodies mislabeled as text/plain (including fragments and BOM).
     html_bodies = [
         b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>",
         b"<!-- proxy --><html><head></head><body>Login</body></html>",
@@ -130,6 +132,8 @@ def test_extract_ws_error_body_sanitizes_and_rejects_html_binary_and_empty():
             b'\xef\xbb\xbf<?xml version="1.0" encoding="utf-8"?>'
             b"<!-- note --><html><body>XHTML</body></html>"
         ),
+        b"<div>Access denied</div>",
+        b"<h1>401 Unauthorized</h1>",
     ]
     for html_body in html_bodies:
         assert (
@@ -142,6 +146,11 @@ def test_extract_ws_error_body_sanitizes_and_rejects_html_binary_and_empty():
     for rejected_ct in (
         "text/html; charset=utf-8",
         "application/xhtml+xml",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "text/javascript",
+        "application/pdf",
         "application/octet-stream",
         "image/png",
         "audio/mpeg",
@@ -160,15 +169,15 @@ def test_extract_ws_error_body_sanitizes_and_rejects_html_binary_and_empty():
         )
 
 
-def test_extract_ws_error_body_redos_resistant_and_size_capped():
-    # Pathological repeated comments must complete in linear time (not O(2^N)).
-    redos_payload = ("<!---->" * 30 + "x").encode("ascii")
+def test_extract_ws_error_body_markup_fast_reject_and_size_capped():
+    # Repeated HTML comments start with '<' and are rejected in O(1) time.
+    comment_payload = ("<!---->" * 30 + "x").encode("ascii")
     t0 = time.monotonic()
     extracted = proxy._extract_ws_error_body(
-        _make_ws_invalid_status(401, redos_payload, "text/plain")
+        _make_ws_invalid_status(401, comment_payload, "text/plain")
     )
     elapsed = time.monotonic() - t0
-    assert extracted == redos_payload.decode("ascii")
+    assert extracted is None
     assert elapsed < 0.5
 
     # Huge bodies are capped upfront at _WS_ERROR_BODY_MAX_BYTES.
@@ -182,7 +191,7 @@ def test_extract_ws_error_body_redos_resistant_and_size_capped():
 
 def test_grpc_status_details_bin_and_hpack_cap_multibyte_utf8():
     msg = "Sign in required 🔐認証: https://accounts.google.com/auth?k=v"
-    encoded = proxy._encode_grpc_status_details_bin(16, msg)
+    encoded = _h2_error._encode_grpc_status_details_bin(16, msg)
     assert not encoded.endswith(b"=")
     pad = b"=" * ((-len(encoded)) % 4)
     parsed = status_pb2.Status()
@@ -193,10 +202,19 @@ def test_grpc_status_details_bin_and_hpack_cap_multibyte_utf8():
     # >20 KiB multi-byte UTF-8 expands heavily under percent-encoding.
     huge = "🔐認証エラー " * 2000
     assert len(huge.encode("utf-8")) > 16384
-    block = proxy._build_grpc_error_hpack_block(16, huge)
-    assert len(block) <= proxy._H2_ERROR_HPACK_MAX_BYTES
+    block = _h2_error._build_grpc_error_hpack_block(16, huge)
+    assert len(block) <= _h2_error._H2_ERROR_HPACK_MAX_BYTES
     assert len(block) <= 7168
     assert b"..." in block
+
+
+def test_should_check_liveness_skips_auth_errors_without_status_details():
+    for status in (
+        grpc.StatusCode.UNAUTHENTICATED,
+        grpc.StatusCode.PERMISSION_DENIED,
+    ):
+        err = _FakeRpcError(status, "auth required")
+        assert core._should_check_liveness_on_error(err) is False
 
 
 # --------------------------------------------------------------------------
@@ -491,12 +509,12 @@ def test_forward_connection_handles_pipelined_http2_preface_and_continuation():
         "\r\n"
     ).encode("ascii")
     h2_payload = (
-        proxy._H2_CLIENT_PREFACE
-        + proxy._h2_frame(proxy._H2_FRAME_SETTINGS, 0x00, 0, b"")
-        + proxy._h2_frame(proxy._H2_FRAME_HEADERS, 0x00, 1, b"\x82")
-        + proxy._h2_frame(
-            proxy._H2_FRAME_CONTINUATION,
-            proxy._H2_FLAG_END_HEADERS,
+        _h2_error._H2_CLIENT_PREFACE
+        + _h2_error._h2_frame(_h2_error._H2_FRAME_SETTINGS, 0x00, 0, b"")
+        + _h2_error._h2_frame(_h2_error._H2_FRAME_HEADERS, 0x00, 1, b"\x82")
+        + _h2_error._h2_frame(
+            _h2_error._H2_FRAME_CONTINUATION,
+            _h2_error._H2_FLAG_END_HEADERS,
             1,
             b"\x86",
         )
@@ -526,11 +544,11 @@ def test_forward_connection_handles_pipelined_http2_preface_and_continuation():
     assert received.startswith(proxy._HTTP_200_RESPONSE)
     frames = _parse_h2_frames(bytes(received[len(proxy._HTTP_200_RESPONSE) :]))
 
-    header_frames = [f for f in frames if f[0] == proxy._H2_FRAME_HEADERS]
-    goaway_frames = [f for f in frames if f[0] == proxy._H2_FRAME_GOAWAY]
+    header_frames = [f for f in frames if f[0] == _h2_error._H2_FRAME_HEADERS]
+    goaway_frames = [f for f in frames if f[0] == _h2_error._H2_FRAME_GOAWAY]
     assert len(header_frames) == 1
     assert header_frames[0][1] == (
-        proxy._H2_FLAG_END_STREAM | proxy._H2_FLAG_END_HEADERS
+        _h2_error._H2_FLAG_END_STREAM | _h2_error._H2_FLAG_END_HEADERS
     )
     assert header_frames[0][2] == 1
     assert b"https://auth.example/consent" in header_frames[0][3]
@@ -558,38 +576,44 @@ def _run_forward_expecting_ws_err(server_sock, auth_header, err):
         ("bad_preface", b"NOT AN HTTP/2 PREFACE AT ALL!!"),
         (
             "oversized_frame",
-            proxy._H2_CLIENT_PREFACE
+            _h2_error._H2_CLIENT_PREFACE
             + struct.pack(
                 "!BBBBBI",
                 0x02,
                 0x00,
                 0x00,
-                proxy._H2_FRAME_HEADERS,
-                proxy._H2_FLAG_END_HEADERS,
+                _h2_error._H2_FRAME_HEADERS,
+                _h2_error._H2_FLAG_END_HEADERS,
                 1,
             ),
         ),
         (
             "even_stream_id",
-            proxy._H2_CLIENT_PREFACE
-            + proxy._h2_frame(
-                proxy._H2_FRAME_HEADERS, proxy._H2_FLAG_END_HEADERS, 2, b"\x82"
+            _h2_error._H2_CLIENT_PREFACE
+            + _h2_error._h2_frame(
+                _h2_error._H2_FRAME_HEADERS,
+                _h2_error._H2_FLAG_END_HEADERS,
+                2,
+                b"\x82",
             ),
         ),
         (
             "zero_stream_id",
-            proxy._H2_CLIENT_PREFACE
-            + proxy._h2_frame(
-                proxy._H2_FRAME_HEADERS, proxy._H2_FLAG_END_HEADERS, 0, b"\x82"
+            _h2_error._H2_CLIENT_PREFACE
+            + _h2_error._h2_frame(
+                _h2_error._H2_FRAME_HEADERS,
+                _h2_error._H2_FLAG_END_HEADERS,
+                0,
+                b"\x82",
             ),
         ),
         (
             "wrong_continuation_stream_id",
-            proxy._H2_CLIENT_PREFACE
-            + proxy._h2_frame(proxy._H2_FRAME_HEADERS, 0x00, 1, b"\x82")
-            + proxy._h2_frame(
-                proxy._H2_FRAME_CONTINUATION,
-                proxy._H2_FLAG_END_HEADERS,
+            _h2_error._H2_CLIENT_PREFACE
+            + _h2_error._h2_frame(_h2_error._H2_FRAME_HEADERS, 0x00, 1, b"\x82")
+            + _h2_error._h2_frame(
+                _h2_error._H2_FRAME_CONTINUATION,
+                _h2_error._H2_FLAG_END_HEADERS,
                 3,
                 b"\x86",
             ),
@@ -600,13 +624,12 @@ def test_try_send_grpc_http2_error_rejects_malformed_client_frames(
     case_name, client_bytes
 ):
     client_sock, server_sock = socket.socketpair()
-    err = proxy._WebSocketHttpError(401, "Sign in required")
     result = {}
 
     def run_server():
         try:
-            result["sent"] = proxy._try_send_grpc_http2_error(
-                server_sock, b"", err
+            result["sent"] = _h2_error.try_send_grpc_http2_error(
+                server_sock, 401, "Sign in required"
             )
         finally:
             server_sock.close()
@@ -638,24 +661,30 @@ def test_try_send_grpc_http2_error_rejects_malformed_client_frames(
         frames = _parse_h2_frames(
             bytes(received[len(proxy._HTTP_200_RESPONSE) :])
         )
-        assert not [f for f in frames if f[0] == proxy._H2_FRAME_HEADERS]
+        assert not [f for f in frames if f[0] == _h2_error._H2_FRAME_HEADERS]
 
 
 def test_try_send_grpc_http2_error_timeout_and_unmapped_status(monkeypatch):
     # Unmapped statuses (e.g. 402, 502, 503) return False before writing 200.
     for unmapped in (402, 502, 503):
         fake_sock = mock.Mock()
-        err = proxy._WebSocketHttpError(unmapped, "body")
-        assert proxy._try_send_grpc_http2_error(fake_sock, b"", err) is False
+        assert (
+            _h2_error.try_send_grpc_http2_error(fake_sock, unmapped, "body")
+            is False
+        )
         fake_sock.sendall.assert_not_called()
 
     # Client stalling before sending HTTP/2 preface exits cleanly on timeout.
-    monkeypatch.setattr(proxy, "_H2_ERROR_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(_h2_error, "_H2_ERROR_TIMEOUT_S", 0.15)
     client_sock, server_sock = socket.socketpair()
-    err = proxy._WebSocketHttpError(401, "Sign in required")
     try:
         t0 = time.monotonic()
-        assert proxy._try_send_grpc_http2_error(server_sock, b"", err) is True
+        assert (
+            _h2_error.try_send_grpc_http2_error(
+                server_sock, 401, "Sign in required"
+            )
+            is True
+        )
         assert time.monotonic() - t0 < 2.0
     finally:
         client_sock.close()
