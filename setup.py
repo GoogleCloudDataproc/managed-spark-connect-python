@@ -69,7 +69,7 @@ class _CleanEggInfo(egg_info):
 
 setup(
     name="google-cloud-spark-connect",
-    version="2.4.1",
+    version="2.4.2",
     description="Managed Spark client library for Spark Connect",
     long_description=long_description,
     long_description_content_type="text/markdown",
