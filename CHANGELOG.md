@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.4.2](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.4.1...v2.4.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ipython:** add per-extra interactive auto-load config ([#262](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/262)) ([4bc29dc](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/4bc29dc3c9693f0fff93e24b4997125a9f0e4248))
+* **proxy:** surface WebSocket 401/403 auth errors and preserve session across sign-in ([#260](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/issues/260)) ([a5084f5](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/commit/a5084f5f98246aaef244f154eea2c531619dffda))
+
 ## [2.4.1](https://github.com/GoogleCloudDataproc/managed-spark-connect-python/compare/v2.4.0...v2.4.1) (2026-12-08)
 
 
