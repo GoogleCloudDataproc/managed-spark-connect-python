@@ -12,34 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from . import sparksql
+from . import magics, sparksql
 from .magics import ManagedSparkMagics
 
 
+def _is_loaded(ipython, ext_name):
+    ext_mgr = getattr(ipython, "extension_manager", None)
+    loaded = getattr(ext_mgr, "loaded", None)
+    return isinstance(loaded, (set, dict, list, tuple)) and ext_name in loaded
+
+
 def load_ipython_extension(ipython):
-    ipython.register_magics(ManagedSparkMagics)
+    if not _is_loaded(ipython, magics.__name__):
+        magics.load_ipython_extension(ipython)
     # %%sparksql is implemented as a standalone extension in `.sparksql` so it
     # can be cleanly split out into a separate project later; delegate to it
     # here so `%load_ext google.cloud.managed_spark_magics` loads both.
-    sparksql.load_ipython_extension(ipython)
+    if not _is_loaded(ipython, sparksql.__name__):
+        sparksql.load_ipython_extension(ipython)
 
 
 def unload_ipython_extension(ipython):
-    magics_mgr = getattr(ipython, "magics_manager", None)
-    magics = getattr(magics_mgr, "magics", None)
-    if isinstance(magics, dict):
-        line_magics = magics.get("line")
-        if isinstance(line_magics, dict):
-            owner = getattr(line_magics.get("dpip"), "__self__", None)
-            if isinstance(owner, ManagedSparkMagics):
-                del line_magics["dpip"]
-    # If %%sparksql was also loaded as an extension in its own right, it stays
-    # until that is unloaded. Removing it here would leave IPython believing
-    # it is still loaded, so a later `%load_ext` of it would do nothing.
-    ext_mgr = getattr(ipython, "extension_manager", None)
-    loaded = getattr(ext_mgr, "loaded", None)
-    if not (
-        isinstance(loaded, (set, dict, list, tuple))
-        and sparksql.__name__ in loaded
-    ):
+    # If a sub-extension was also loaded in its own right, it stays until that
+    # extension is unloaded. Removing it here would leave IPython believing it
+    # is still loaded, so a later `%load_ext` of it would do nothing.
+    if not _is_loaded(ipython, magics.__name__):
+        magics.unload_ipython_extension(ipython)
+    if not _is_loaded(ipython, sparksql.__name__):
         sparksql.unload_ipython_extension(ipython)

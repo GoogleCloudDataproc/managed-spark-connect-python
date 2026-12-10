@@ -346,6 +346,12 @@ def _make_mock_shell(user_ns=None, config=None):
     return mock_ip
 
 
+_MAGICS_EXTENSION_CALLS = [
+    mock.call("google.cloud.managed_spark_magics.magics"),
+    mock.call("google.cloud.managed_spark_magics.sparksql"),
+]
+
+
 class TestExtrasUnit(unittest.TestCase):
 
     def setUp(self):
@@ -394,8 +400,9 @@ class TestExtrasUnit(unittest.TestCase):
             {"explore_dataframe": explore_dataframe}
         )
         self.assertIs(mock_ip.user_ns["explore_dataframe"], explore_dataframe)
-        mock_ip.extension_manager.load_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
         output = stdout_capture.getvalue()
         self.assertIn("[google.cloud.managed_spark_connect]", output)
@@ -482,8 +489,9 @@ class TestExtrasUnit(unittest.TestCase):
         self.assertIn("Did not inject", output)
         self.assertIn("Unreprable", output)
         # A broken __repr__ must not abort the rest of the initialization.
-        mock_ip.extension_manager.load_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
 
     @mock.patch("IPython.get_ipython")
@@ -573,8 +581,9 @@ class TestExtrasUnit(unittest.TestCase):
                 _init_extras()
 
         self.assertIn("explore_dataframe", mock_ip.user_ns)
-        mock_ip.extension_manager.load_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
 
     @mock.patch("IPython.get_ipython")
@@ -620,8 +629,9 @@ class TestExtrasUnit(unittest.TestCase):
 
         _get_or_create_config(mock_ip).enable_extras = False
         self.assertIs(mock_ip.user_ns.get("explore_dataframe"), custom_fn)
-        mock_ip.extension_manager.unload_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.unload_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
 
     @mock.patch("IPython.get_ipython", side_effect=RuntimeError("Kernel error"))
@@ -700,8 +710,9 @@ class TestExtrasUnit(unittest.TestCase):
             "Failed to load interactive extras", stdout_capture.getvalue()
         )
         # The magics are independent of colabsqlviz and should still load.
-        mock_ip.extension_manager.load_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
 
     @mock.patch("IPython.get_ipython")
@@ -722,8 +733,9 @@ class TestExtrasUnit(unittest.TestCase):
 
         mock_ip.push.assert_not_called()
         self.assertNotIn("explore_dataframe", mock_ip.user_ns)
-        mock_ip.extension_manager.load_extension.assert_called_once_with(
-            "google.cloud.managed_spark_magics"
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
         )
         # Only what was actually loaded is listed, and a missing optional
         # dependency is not a failure.
@@ -770,6 +782,8 @@ class TestExtrasUnit(unittest.TestCase):
             {
                 "google.colabsqlviz": None,
                 "google.cloud.managed_spark_magics": None,
+                "google.cloud.managed_spark_magics.magics": None,
+                "google.cloud.managed_spark_magics.sparksql": None,
             },
         ):
             with mock.patch("sys.stdout", stdout_capture):
@@ -781,10 +795,7 @@ class TestExtrasUnit(unittest.TestCase):
     @mock.patch("IPython.get_ipython")
     def test_summary_not_repeated_on_second_load(self, mock_get_ipython):
         import io
-        from google.cloud.managed_spark_connect._ipython import (
-            _init_extras,
-            _load_extras_for_shell,
-        )
+        from google.cloud.managed_spark_connect._ipython import _init_extras
 
         mock_ip = _make_mock_shell()
         mock_get_ipython.return_value = mock_ip
@@ -794,10 +805,95 @@ class TestExtrasUnit(unittest.TestCase):
 
         stdout_capture = io.StringIO()
         with mock.patch("sys.stdout", stdout_capture):
-            _load_extras_for_shell(mock_ip)
+            _init_extras()
 
         # Everything is already loaded, so there is nothing new to report.
         self.assertEqual(stdout_capture.getvalue(), "")
+
+    @mock.patch("IPython.get_ipython")
+    def test_per_extra_disable_skips_explore_conflict_warning(
+        self, mock_get_ipython
+    ):
+        import io
+        from traitlets.config import Config
+        from google.cloud.managed_spark_connect._ipython import _init_extras
+
+        cfg = Config()
+        cfg.ManagedSparkConnect.enable_explore_dataframe = False
+        mock_ip = _make_mock_shell(
+            user_ns={"explore_dataframe": 42}, config=cfg
+        )
+        mock_get_ipython.return_value = mock_ip
+
+        stdout_capture = io.StringIO()
+        with mock.patch("sys.stdout", stdout_capture):
+            _init_extras()
+
+        output = stdout_capture.getvalue()
+        self.assertNotIn("Did not inject", output)
+        self.assertEqual(mock_ip.user_ns["explore_dataframe"], 42)
+        self.assertEqual(
+            mock_ip.extension_manager.load_extension.call_args_list,
+            _MAGICS_EXTENSION_CALLS,
+        )
+
+    @mock.patch("IPython.get_ipython")
+    def test_toggling_unrelated_extra_does_not_repeat_explore_warning(
+        self, mock_get_ipython
+    ):
+        import io
+        from google.cloud.managed_spark_connect._ipython import (
+            _get_or_create_config,
+            _init_extras,
+        )
+
+        mock_ip = _make_mock_shell(user_ns={"explore_dataframe": 42})
+        mock_get_ipython.return_value = mock_ip
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            _init_extras()
+
+        cfg = _get_or_create_config(mock_ip)
+        stdout_capture = io.StringIO()
+        with mock.patch("sys.stdout", stdout_capture):
+            cfg.enable_dpip = False
+            cfg.enable_explore_dataframe = True
+
+        self.assertEqual(stdout_capture.getvalue(), "")
+        mock_ip.extension_manager.unload_extension.assert_called_once_with(
+            "google.cloud.managed_spark_magics.magics"
+        )
+
+    @mock.patch("IPython.get_ipython")
+    def test_per_extra_rejects_non_bool_values(self, mock_get_ipython):
+        from traitlets import TraitError
+        from google.cloud.managed_spark_connect._ipython import (
+            _get_or_create_config,
+        )
+
+        mock_ip = _make_mock_shell()
+        mock_get_ipython.return_value = mock_ip
+        cfg = _get_or_create_config(mock_ip)
+        for trait in (
+            "enable_explore_dataframe",
+            "enable_dpip",
+            "enable_sparksql",
+            "enable_cellmonitor",
+        ):
+            with self.subTest(trait=trait):
+                with self.assertRaises(TraitError):
+                    setattr(cfg, trait, "false")
+
+    def test_extra_traits_are_declared(self):
+        from google.cloud.managed_spark_connect._ipython import (
+            ManagedSparkConnect,
+            _EXTRA_TRAITS,
+        )
+
+        self.assertLessEqual(
+            set(_EXTRA_TRAITS),
+            set(ManagedSparkConnect.class_trait_names(config=True)),
+        )
 
     def test_is_module_available(self):
         from google.cloud.managed_spark_connect._ipython import (
@@ -875,6 +971,9 @@ class TestExtrasInteractiveShell(unittest.TestCase):
         _pop_our_magics(self.ip)
         self.ip.extension_manager.loaded.discard(
             "google.cloud.managed_spark_magics"
+        )
+        self.ip.extension_manager.loaded.discard(
+            "google.cloud.managed_spark_magics.magics"
         )
         self.ip.extension_manager.loaded.discard(
             "google.cloud.managed_spark_magics.sparksql"
@@ -1156,6 +1255,174 @@ class TestExtrasInteractiveShell(unittest.TestCase):
 
         self.assertIn("explore_dataframe", self.ip.user_ns)
         self._assert_magics(present=True)
+
+    def test_real_shell_per_extra_denylist_and_env_opt_out(self):
+        import io
+        import os
+        from google.cloud.managed_spark_connect import _ipython
+
+        self.ip.config.ManagedSparkConnect.enable_explore_dataframe = False
+        self.ip.config.ManagedSparkConnect.enable_cellmonitor = False
+        stdout_capture = io.StringIO()
+        with mock.patch("sys.stdout", stdout_capture):
+            _ipython._init_extras()
+
+        magics = self.ip.magics_manager.magics
+        self.assertNotIn("explore_dataframe", self.ip.user_ns)
+        self.assertIn("dpip", magics["line"])
+        self.assertIn("sparksql", magics["line"])
+        self.assertIn("sparksql", magics["cell"])
+        self.assertNotIn("cellmonitor", magics["line"])
+        output = stdout_capture.getvalue()
+        self.assertIn("%dpip", output)
+        self.assertIn("%%sparksql", output)
+        self.assertNotIn("explore_dataframe", output)
+        self.assertNotIn("cellmonitor", output)
+
+        # Unset per-extra traits still inherit MANAGED_SPARK_CONNECT_ENABLE_EXTRAS.
+        self._reset_shell_extras()
+        _ipython._SHELL_STATES.clear()
+        self.ip.config.ManagedSparkConnect.enable_explore_dataframe = False
+        self.ip.config.ManagedSparkConnect.enable_cellmonitor = False
+        with mock.patch.dict(os.environ, {_ipython.ENV_ENABLE_EXTRAS: "false"}):
+            with mock.patch("sys.stdout", io.StringIO()):
+                _ipython._init_extras()
+
+        self.assertNotIn("explore_dataframe", self.ip.user_ns)
+        self._assert_magics(present=False)
+        self.assertNotIn("cellmonitor", magics["line"])
+
+    def test_real_shell_per_extra_allowlist_overrides_disable_all(self):
+        import io
+        import os
+        from google.cloud.managed_spark_connect import _ipython
+
+        self.ip.config.ManagedSparkConnect.enable_extras = False
+        self.ip.config.ManagedSparkConnect.enable_sparksql = True
+        with mock.patch("sys.stdout", io.StringIO()):
+            _ipython._init_extras()
+
+        magics = self.ip.magics_manager.magics
+        self.assertNotIn("explore_dataframe", self.ip.user_ns)
+        self.assertNotIn("dpip", magics["line"])
+        self.assertIn("sparksql", magics["line"])
+        self.assertIn("sparksql", magics["cell"])
+        self.assertNotIn("cellmonitor", magics["line"])
+
+        # Explicit per-extra True also overrides MANAGED_SPARK_CONNECT_ENABLE_EXTRAS=false.
+        self._reset_shell_extras()
+        _ipython._SHELL_STATES.clear()
+        self.ip.config.ManagedSparkConnect.enable_dpip = True
+        with mock.patch.dict(os.environ, {_ipython.ENV_ENABLE_EXTRAS: "false"}):
+            with mock.patch("sys.stdout", io.StringIO()):
+                _ipython._init_extras()
+
+        self.assertNotIn("explore_dataframe", self.ip.user_ns)
+        self.assertIn("dpip", magics["line"])
+        self.assertNotIn("sparksql", magics["line"])
+        self.assertNotIn("sparksql", magics["cell"])
+        self.assertNotIn("cellmonitor", magics["line"])
+
+    def test_real_shell_live_per_extra_toggle_and_reset_to_none(self):
+        import io
+        from google.cloud.managed_spark_connect._ipython import _init_extras
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            _init_extras()
+
+        magics = self.ip.magics_manager.magics
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_dpip = False"
+        )
+        self.assertNotIn("dpip", magics["line"])
+        self.assertIn("sparksql", magics["line"])
+        self.assertIn("sparksql", magics["cell"])
+        self.assertIn("explore_dataframe", self.ip.user_ns)
+        self.assertIn("cellmonitor", magics["line"])
+
+        # Resetting back to None re-inherits enable_extras (True).
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.ip.run_line_magic(
+                "config", "ManagedSparkConnect.enable_dpip = None"
+            )
+        self.assertIn("dpip", magics["line"])
+
+        # Pinning sparksql to True keeps it loaded when enable_extras flips False.
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_sparksql = True"
+        )
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_extras = False"
+        )
+        self.assertNotIn("explore_dataframe", self.ip.user_ns)
+        self.assertNotIn("dpip", magics["line"])
+        self.assertNotIn("cellmonitor", magics["line"])
+        self.assertIn("sparksql", magics["line"])
+        self.assertIn("sparksql", magics["cell"])
+
+        # Clearing the pin back to None drops it to match enable_extras (False).
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_sparksql = None"
+        )
+        self.assertNotIn("sparksql", magics["line"])
+        self.assertNotIn("sparksql", magics["cell"])
+
+    def test_real_shell_batched_config_update(self):
+        import io
+        from google.cloud.managed_spark_connect._ipython import (
+            _get_or_create_config,
+            _init_extras,
+        )
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            _init_extras()
+
+        cfg = _get_or_create_config(self.ip)
+        magics = self.ip.magics_manager.magics
+        with cfg.hold_trait_notifications():
+            cfg.enable_extras = False
+            cfg.enable_dpip = False
+        self.assertNotIn("dpip", magics["line"])
+
+        with cfg.hold_trait_notifications():
+            cfg.enable_dpip = None
+        self.assertNotIn("dpip", magics["line"])
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            with cfg.hold_trait_notifications():
+                cfg.enable_extras = True
+                cfg.enable_dpip = True
+        self.assertIn("dpip", magics["line"])
+
+    def test_real_shell_disable_preserves_later_umbrella_load_ext(self):
+        import io
+        from google.cloud.managed_spark_connect._ipython import _init_extras
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            _init_extras()
+
+        magics = self.ip.magics_manager.magics
+        original_dpip = magics["line"]["dpip"]
+        self.ip.run_line_magic("load_ext", "google.cloud.managed_spark_magics")
+        self.assertIs(magics["line"]["dpip"], original_dpip)
+
+        # Disabling auto-load must leave %dpip intact while the umbrella
+        # extension is explicitly loaded, and hand unload ownership over to it.
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_dpip = False"
+        )
+        self.assertIn("dpip", magics["line"])
+
+        self.ip.run_line_magic(
+            "unload_ext", "google.cloud.managed_spark_magics"
+        )
+        self.assertNotIn("dpip", magics["line"])
+        self.assertIn("sparksql", magics["cell"])
+
+        self.ip.run_line_magic(
+            "config", "ManagedSparkConnect.enable_sparksql = False"
+        )
+        self.assertNotIn("sparksql", magics["cell"])
 
 
 _IMPORT_ORDER_PROBE = """
