@@ -15,6 +15,7 @@
 
 import base64
 from concurrent import futures
+import errno
 import logging
 import pickle
 import socket
@@ -637,8 +638,16 @@ def test_try_send_grpc_http2_error_rejects_malformed_client_frames(
     t = threading.Thread(target=run_server, daemon=True)
     t.start()
     try:
-        client_sock.sendall(client_bytes)
-        client_sock.shutdown(socket.SHUT_WR)
+        try:
+            client_sock.sendall(client_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        else:
+            try:
+                client_sock.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                if exc.errno != errno.ENOTCONN:
+                    raise
         client_sock.settimeout(3.0)
         received = bytearray()
         while True:
@@ -689,6 +698,140 @@ def test_try_send_grpc_http2_error_timeout_and_unmapped_status(monkeypatch):
     finally:
         client_sock.close()
         server_sock.close()
+
+
+@pytest.mark.parametrize(
+    "send_valid_auth,bridge_error,expected_status,expected_level,expected_msg",
+    [
+        (
+            True,
+            _make_ws_invalid_status(503, b"no healthy upstream"),
+            b"HTTP/1.1 502",
+            logging.WARNING,
+            "Proxy connection 1 failed",
+        ),
+        (
+            True,
+            proxy._WebSocketHttpError(401, "Sign in required"),
+            b"HTTP/1.1 502",
+            logging.DEBUG,
+            "Proxy connection 1 surfaced upstream HTTP 401 error",
+        ),
+        (
+            False,
+            None,
+            b"HTTP/1.1 407",
+            logging.WARNING,
+            "Rejected unauthenticated proxy connection 1",
+        ),
+    ],
+)
+def test_proxy_logs_error_when_stopped_immediately_on_response(
+    caplog,
+    send_valid_auth,
+    bridge_error,
+    expected_status,
+    expected_level,
+    expected_msg,
+):
+    """Pre-shutdown failure logs are emitted before the error response bytes."""
+    real_send = proxy._try_send_http_response
+    real_shutdown = proxy._shutdown_and_close
+    stop_marked_killed = threading.Event()
+    waited = []
+    p = proxy.ManagedSparkSessionProxy(0, "backend.example.com")
+
+    def pause_after_response(conn, payload):
+        real_send(conn, payload)
+        waited.append(stop_marked_killed.wait(timeout=5.0))
+
+    def signal_killed(*socks):
+        if p._killed:
+            stop_marked_killed.set()
+        real_shutdown(*socks)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger=proxy.__name__),
+        mock.patch.object(
+            proxy, "connect_tcp_bridge", side_effect=bridge_error
+        ),
+        mock.patch.object(
+            proxy._h2_error, "try_send_grpc_http2_error", return_value=False
+        ),
+        mock.patch.object(
+            proxy, "_try_send_http_response", side_effect=pause_after_response
+        ),
+        mock.patch.object(
+            proxy, "_shutdown_and_close", side_effect=signal_killed
+        ),
+    ):
+        p.start()
+        try:
+            auth_line = (
+                f"Proxy-Authorization: {p.proxy_authorization}\r\n"
+                if send_valid_auth
+                else ""
+            )
+            with socket.create_connection(("127.0.0.1", p.port)) as client:
+                client.settimeout(5.0)
+                client.sendall(
+                    (
+                        f"CONNECT {proxy._HTTP_CONNECT_TARGET} HTTP/1.1\r\n"
+                        f"Host: {proxy._HTTP_CONNECT_TARGET}\r\n"
+                        f"{auth_line}\r\n"
+                    ).encode("ascii")
+                )
+                assert client.recv(1024).startswith(expected_status)
+        finally:
+            p.stop()
+
+    assert waited == [True]
+    matches = [r for r in caplog.records if expected_msg in r.getMessage()]
+    assert len(matches) == 1
+    assert matches[0].levelno == expected_level
+    if expected_msg == "Proxy connection 1 failed":
+        assert matches[0].exc_info is not None
+
+
+def test_proxy_suppresses_failure_logs_after_stop(caplog):
+    """Failures encountered after stop() stay suppressed without throttling."""
+    p = proxy.ManagedSparkSessionProxy(0, "backend.example.com")
+    p.stop()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger=proxy.__name__),
+        mock.patch.object(
+            proxy,
+            "connect_tcp_bridge",
+            side_effect=_make_ws_invalid_status(503, b"no healthy upstream"),
+        ),
+    ):
+        client_sock, server_sock = socket.socketpair()
+        with client_sock, server_sock:
+            client_sock.sendall(
+                (
+                    f"CONNECT {proxy._HTTP_CONNECT_TARGET} HTTP/1.1\r\n"
+                    f"Host: {proxy._HTTP_CONNECT_TARGET}\r\n"
+                    f"Proxy-Authorization: {p.proxy_authorization}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+            p._handle_connection(1, server_sock, ("127.0.0.1", 1), None)
+
+        bad_client, bad_server = socket.socketpair()
+        with bad_client, bad_server:
+            bad_client.sendall(
+                (
+                    f"CONNECT {proxy._HTTP_CONNECT_TARGET} HTTP/1.1\r\n"
+                    f"Host: {proxy._HTTP_CONNECT_TARGET}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+            p._handle_connection(2, bad_server, ("127.0.0.1", 2), None)
+
+    assert caplog.records == []
+    assert p._conn_failure_logged is False
+    assert p._auth_reject_logged is False
 
 
 # --------------------------------------------------------------------------

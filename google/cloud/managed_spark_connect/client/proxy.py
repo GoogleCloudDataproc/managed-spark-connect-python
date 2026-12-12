@@ -933,6 +933,8 @@ def authenticate_connect_handshake(
     expected_proxy_auth,
     expected_target=_HTTP_CONNECT_TARGET,
     timeout_s=_HTTP_CONNECT_TIMEOUT_S,
+    *,
+    on_error=None,
 ):
     """Validate an HTTP ``CONNECT`` request with ``Proxy-Authorization``.
 
@@ -940,7 +942,8 @@ def authenticate_connect_handshake(
     ``timeout_s`` seconds and verifies the ``Proxy-Authorization`` header using
     constant-time comparison before any upstream tunnel is opened. On failure,
     attempts to send an appropriate HTTP 4xx response and raises
-    :class:`ProxyAuthError`.
+    :class:`ProxyAuthError`. If ``on_error`` is provided, it is invoked with
+    the :class:`ProxyAuthError` before any HTTP response is written.
 
     Returns:
         Any pipelined bytes that arrived immediately after ``\\r\\n\\r\\n``
@@ -959,6 +962,8 @@ def authenticate_connect_handshake(
             raw_headers, expected_target, expected_proxy_auth
         )
     except ProxyAuthError as exc:
+        if on_error is not None:
+            on_error(exc)
         if exc.response is not None:
             _try_send_http_response(conn, exc.response)
         raise
@@ -979,6 +984,7 @@ def forward_connection(
     *,
     expected_proxy_auth,
     on_handshake_done=None,
+    on_error=None,
 ):
     """Authenticate `conn`, open a bridge to `target_host`, and forward bytes.
 
@@ -1015,6 +1021,8 @@ def forward_connection(
             present in their HTTP ``CONNECT`` handshake.
         on_handshake_done: Optional zero-arg callback invoked once the
             authentication handshake finishes (whether it succeeds or fails).
+        on_error: Optional callback invoked with a connection-setup exception
+            before any HTTP or HTTP/2 error response is written to ``conn``.
     """
     waiting_since = (
         proxy_instance.waiting_since if proxy_instance is not None else None
@@ -1036,7 +1044,7 @@ def forward_connection(
             try:
                 with recorder.span("proxy.auth", conn=conn_number):
                     leftover = authenticate_connect_handshake(
-                        conn, expected_proxy_auth
+                        conn, expected_proxy_auth, on_error=on_error
                     )
             except ProxyAuthError as exc:
                 if recorder.enabled:
@@ -1052,6 +1060,8 @@ def forward_connection(
             try:
                 ws_cm = connect_tcp_bridge(target_host, recorder, conn_number)
             except _WebSocketHttpError as exc:
+                if on_error is not None:
+                    on_error(exc)
                 client_sock = (
                     _PrefixedSocket(conn, leftover) if leftover else conn
                 )
@@ -1064,7 +1074,9 @@ def forward_connection(
                 ):
                     _try_send_http_response(conn, _HTTP_502_RESPONSE)
                 raise
-            except Exception:
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(exc)
                 _try_send_http_response(conn, _HTTP_502_RESPONSE)
                 raise
             with ws_cm as websocket_conn:
@@ -1233,6 +1245,8 @@ class ManagedSparkSessionProxy(object):
 
     def _log_auth_rejection(self, conn_number, addr, detail):
         with self._conn_lock:
+            if self._killed:
+                return
             already_logged = self._auth_reject_logged
             self._auth_reject_logged = True
         level = logging.DEBUG if already_logged else logging.WARNING
@@ -1242,6 +1256,36 @@ class ManagedSparkSessionProxy(object):
             conn_number,
             addr,
             detail,
+        )
+
+    def _log_connection_error(self, conn_number, addr, exc):
+        if isinstance(exc, ProxyAuthError):
+            self._log_auth_rejection(conn_number, addr, exc)
+            return
+        if isinstance(exc, _WebSocketHttpError):
+            with self._conn_lock:
+                if self._killed:
+                    return
+            logger.debug(
+                "Proxy connection %s surfaced upstream HTTP %s error",
+                conn_number,
+                exc.status_code,
+            )
+            return
+        # gRPC reconnects quickly, so an outage (e.g. a backend 503)
+        # fails one connection after another: warn once, until a
+        # connection succeeds again.
+        with self._conn_lock:
+            if self._killed:
+                return
+            already_logged = self._conn_failure_logged
+            self._conn_failure_logged = True
+        level = logging.DEBUG if already_logged else logging.WARNING
+        logger.log(
+            level,
+            "Proxy connection %s failed",
+            conn_number,
+            exc_info=exc,
         )
 
     def _handle_connection(
@@ -1254,12 +1298,20 @@ class ManagedSparkSessionProxy(object):
         handshake_slot_acquired=False,
     ):
         slot_released = not handshake_slot_acquired
+        logged_exc = None
 
         def release_handshake_slot():
             nonlocal slot_released
             if not slot_released:
                 slot_released = True
                 self._handshake_slots.release()
+
+        def log_error(exc):
+            nonlocal logged_exc
+            if exc is logged_exc:
+                return
+            logged_exc = exc
+            self._log_connection_error(conn_number, addr, exc)
 
         try:
             forward_connection(
@@ -1274,32 +1326,10 @@ class ManagedSparkSessionProxy(object):
                 on_backend_close=self._unregister_backend_socket,
                 expected_proxy_auth=self._expected_proxy_auth,
                 on_handshake_done=release_handshake_slot,
+                on_error=log_error,
             )
-        except ProxyAuthError as exc:
-            if not self._killed:
-                self._log_auth_rejection(conn_number, addr, exc)
-        except _WebSocketHttpError as exc:
-            if not self._killed:
-                logger.debug(
-                    "Proxy connection %s surfaced upstream HTTP %s error",
-                    conn_number,
-                    exc.status_code,
-                )
-        except Exception:
-            if not self._killed:
-                # gRPC reconnects quickly, so an outage (e.g. a backend 503)
-                # fails one connection after another: warn once, until a
-                # connection succeeds again.
-                with self._conn_lock:
-                    already_logged = self._conn_failure_logged
-                    self._conn_failure_logged = True
-                level = logging.DEBUG if already_logged else logging.WARNING
-                logger.log(
-                    level,
-                    "Proxy connection %s failed",
-                    conn_number,
-                    exc_info=True,
-                )
+        except Exception as exc:
+            log_error(exc)
         finally:
             release_handshake_slot()
             # forward_connection closes conn itself once it enters
